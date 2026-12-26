@@ -1,0 +1,232 @@
+# LocalBridge
+
+A free, open-source [MCP](https://modelcontextprotocol.io) server that gives AI assistants controlled access to
+your Mac: **files, Calendar, Reminders, Notes, Messages, Mail, Music, Git, LaTeX, sandboxed Python and a
+job-application browser**. It runs locally. ChatGPT reaches it through OpenAI's Secure MCP Tunnel; Claude Desktop,
+Claude Code and Cursor use stdio.
+
+> **Status: early (0.1).** macOS only. Developed and tested on macOS 26 with Python 3.11. Read
+> [Security limitations](#security-limitations) before exposing it to a cloud AI.
+
+## Features
+
+| Area | What the AI can do | Default |
+|---|---|---|
+| Files | List, read (text, code, PDF, Word, RTF, Pages, HTML, images), Spotlight search, write, move, copy, trash | on, inside allowed folders |
+| Calendar, Reminders | Read, create, update, delete (EventKit) | on |
+| Git | status, diff, log, add, commit, branch in configured projects (no push/pull) | on, projects only |
+| LaTeX, Python | Compile with Tectonic; run Python scripts, both under `sandbox-exec` | on (`write` / `exec` tier) |
+| Notes | List folders, search, read, create, append (AppleScript) | **off** |
+| Messages | List chats, read, search; sending is a separate switch | **off** |
+| Mail | List mailboxes, search, read; sending is a separate switch | **off** |
+| Music | Now playing, playlists, search, playback control | **off** |
+| Web | Fill job applications in LocalBridge's own browser window, with approval for every submission | **off** |
+
+## Tools and tiers
+
+Every tool has a tier. A server only registers tools at or below its tier, so a client cannot see or call
+anything above it. App tools also need their switch (see [Configuration](#configuration)).
+
+| Tier | Tools |
+|---|---|
+| `ping` | `ping` |
+| `read` | `get_current_context`, `list_directory`, `read_file`, `search_files`, `recent_files`, `get_file_info`, `list_calendars`, `get_events`, `list_reminder_lists`, `get_reminders`, `list_projects`, `git_status`, `git_diff`, `git_log`; with switches: `list_note_folders`, `search_notes`, `read_note`, `list_chats`, `read_chat`, `search_messages`, `list_mailboxes`, `search_mail`, `read_email`, `now_playing`, `list_playlists`, `search_library`, `web_read`, `web_screenshot`, `web_sessions`, `list_applications` |
+| `write` | `write_file`, `create_folder`, `move_file`, `copy_file`, `trash_file`, `create_event`, `update_event`, `delete_event`, `create_reminder`, `update_reminder`, `delete_reminder`, `git_add`, `git_commit`, `git_branch`, `compile_latex`; with switches: `create_note`, `append_to_note`, `send_message`, `send_email`, `music_control`, `play`, `web_open`, `web_fill`, `web_upload`, `web_click`, `web_show`, `web_close` |
+| `exec` | `run_python_script` |
+| local only | `open_file` (never exposed over HTTP) |
+
+`localbridge tools --http --tier read` prints exactly what a configuration exposes.
+
+## Install
+
+Requires macOS 14+ and Python 3.10+. Optional: `brew install tectonic` for LaTeX.
+
+```bash
+git clone https://github.com/Zxnnkj77/LocalBridge.git ~/LocalBridge
+cd ~/LocalBridge
+python3 -m venv .venv && .venv/bin/pip install -e .
+.venv/bin/localbridge init          # creates ~/.localbridge/config.json and a private HTTP token
+.venv/bin/localbridge permissions   # asks macOS for Calendar and Reminders access
+.venv/bin/localbridge doctor        # security checks for the configured HTTP tier
+```
+
+For the web tools: `.venv/bin/pip install -e '.[web]' && .venv/bin/python -m playwright install chromium`.
+
+State (config, token, audit log, browser profiles) lives in `~/.localbridge`. Set `LOCALBRIDGE_HOME` to use
+another folder, e.g. one per client.
+
+## Configuration
+
+`~/.localbridge/config.json` (every key is optional):
+
+```json
+{
+  "allowed_roots": ["~"],
+  "http": { "tier": "read", "port": 18765, "allowed_roots": ["~/Documents", "~/Desktop", "~/Downloads"] },
+  "projects": { "my-paper": "~/Documents/my-paper" },
+  "disabled_tools": [],
+  "approval": { "mode": "dialog", "timeout_seconds": 60 },
+  "python": { "timeout": 60, "allow_network": false },
+  "latex": { "allow_network": true }
+}
+```
+
+App tools that touch personal data are **off by default**. Turn on only the ones you want, then restart the
+server and refresh the tool list in your AI client:
+
+```jsonc
+{
+  "allow_notes": true,           // Notes read + write tools
+  "allow_messages": true,        // read Messages (needs Full Disk Access)
+  "allow_messages_send": false,  // send_message: approval dialog, max 5 per 10 minutes
+  "allow_mail": true,            // read Mail (needs Full Disk Access)
+  "allow_mail_send": false,      // send_email: approval dialog, max 5 per 10 minutes
+  "allow_music": false,
+  "allow_web": true,             // job-application browser (see below)
+  "web": {
+    "allowed_sites": ["greenhouse.io", "lever.co", "ashbyhq.com", "myworkdayjobs.com", "workday.com"],
+    "allow_any_site": false,
+    "upload_folder": "~/Documents/Job",
+    "max_submits_per_day": 30
+  },
+  "messages": { "redact_codes": true }  // hide one-time codes and sign-in links in Messages and Mail
+}
+```
+
+(JSON itself doesn't allow comments; they're explanations only.)
+
+### macOS permissions
+
+macOS grants these to the app that starts the server (usually your terminal), and only to processes started
+after you grant them, so restart the server afterwards.
+
+| Feature | Permission (System Settings → Privacy & Security) |
+|---|---|
+| Calendar, Reminders | Calendars, Reminders (`localbridge permissions` asks) |
+| Messages, Mail | Full Disk Access (they read `~/Library/Messages/chat.db` and `~/Library/Mail` read-only) |
+| Names in Messages | Contacts (optional; otherwise you see phone numbers) |
+| Notes, Music, sending Messages/Mail | Automation for that app (macOS asks on first use) |
+
+### Web tools (job applications)
+
+LocalBridge opens **its own visible Chromium window** (Playwright), never your everyday browser, with one saved
+login per `session` name (under `$LOCALBRIDGE_HOME/web/sessions`). You sign in and handle CAPTCHAs and 2FA yourself
+in that window; the AI uses `web_open`, `web_read` (fields with refs + page text), `web_fill`, `web_upload`,
+`web_click`, `web_screenshot`, `web_show`, `web_close`, `web_sessions` and `list_applications`.
+
+- Only sites in `web.allowed_sites` (subdomains included) can be opened or read. `allow_any_site` lifts that.
+- This Mac and private/local network addresses are blocked for every request, whatever the allowlist.
+- No tool runs AI-written JavaScript; password fields can't be filled; uploads only from `web.upload_folder`.
+- A click that submits a form first shows a dialog on the Mac with the site and every filled field (Deny is the
+  default). Submissions are logged to `web/applications.jsonl` and capped per day.
+- Automating some sites (e.g. LinkedIn) may break their terms; that's why they aren't in the default list.
+
+## Connecting an AI client
+
+### ChatGPT (Secure MCP Tunnel)
+
+Terminal 1, the server:
+
+```bash
+cd ~/LocalBridge && .venv/bin/localbridge serve --http
+```
+
+Terminal 2, the tunnel. It injects the token from the file, so the token never reaches ChatGPT:
+
+```bash
+export CONTROL_PLANE_API_KEY=...            # your runtime key; type it, never commit it
+export CONTROL_PLANE_TUNNEL_ID=tunnel_...
+export MCP_SERVER_URL=http://127.0.0.1:18765/mcp
+export MCP_OAUTH_DISCOVERY=disabled
+export MCP_EXTRA_HEADERS="X-LocalBridge-Token: file:$HOME/.localbridge/http_token"
+tunnel-client run --log.level=info
+```
+
+`scripts/start-tunnel.sh` does the same in the background and keeps the runtime key in the macOS Keychain.
+To expose less, run `localbridge serve --http --tier read`. `--no-auth` is only allowed with `--tier ping`.
+
+### Claude Desktop / Claude Code (stdio)
+
+```bash
+claude mcp add localbridge -- ~/LocalBridge/.venv/bin/python -m localbridge
+```
+
+## Security model
+
+- **HTTP binds to 127.0.0.1 only.** Every request needs the token from `~/.localbridge/http_token`, sent as
+  `X-LocalBridge-Token` or `Authorization: Bearer`. The token file is private (0600). Requests with a browser
+  `Origin` or a foreign `Host` are rejected, which blocks DNS rebinding and malicious web pages.
+- **Pre-flight checks.** Tiers above `ping` won't start over HTTP unless `localbridge doctor` passes: the token
+  exists, is strong and private; the folder allowlist is narrow (your whole home folder only with
+  `"http": {"allow_home": true}`, and then hidden and Library paths stay read-only); LocalBridge's own source isn't
+  a project; secrets are blocked; for `exec`, live probes confirm the sandbox holds.
+- **Folder allowlists.** Remote clients get `http.allowed_roots` plus configured projects; local clients get
+  `allowed_roots`. Symlinks are resolved before checking, so links can't escape. Remote clients can't modify
+  LocalBridge's own code.
+- **Always blocked:** `~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains, browser profiles, Mail and Messages data (except
+  through their own read-only tools), shell history, tunnel-client config, and `~/.localbridge`; secret-looking
+  files anywhere (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `*.kdbx`); writes to `.git/`, virtualenvs and
+  shell startup files.
+- **Confirmations.** Trash, overwrite, deleting events or reminders, editing all future occurrences, sending a
+  message or email and submitting a web form need approval. Over HTTP that's a Mac dialog with Deny selected; only
+  Allow within 60 seconds proceeds. Stdio defaults to a preview plus a one-time code bound to the exact arguments
+  (5 minutes, single use); sending and web submissions always use the Mac dialog. `"approval": {"mode": "dialog"}`
+  requires the Mac dialog for everything on both transports.
+- **Git** runs only in configured projects, with hooks, fsmonitor, pagers, external diff/textconv, credential
+  helpers and ssh disabled. No push, pull or fetch; nothing is force-reset or deleted.
+- **Python and LaTeX** run under `sandbox-exec`: no reads in your home folder outside the project and toolchain,
+  writes only inside the project, no other programs, apps, URLs or AppleEvents, no network for Python by default,
+  LaTeX shell-escape never enabled, Python killed at its timeout.
+- **No unrestricted shell.** Every subprocess uses a fixed argv; AppleScript programs are fixed and receive data
+  only as arguments.
+- **Audit log.** Every tool call is appended to `~/.localbridge/audit.log` (0600). File contents are redacted;
+  arguments of Notes, Messages, Mail, Music and web tools aren't logged at all.
+
+## Security limitations
+
+Read these before connecting a cloud AI.
+
+- **What the AI reads leaves your Mac.** Anything a tool returns is sent to the AI provider (OpenAI, Anthropic, …)
+  and handled under their terms. LocalBridge limits *what* can be read, not where it goes afterwards.
+- **Prompt injection is mitigated, not solved.** Emails, messages, notes and web pages are written by other people
+  and can try to steer the AI. Tiers, switches, allowlists, redaction and approval dialogs reduce the damage, but
+  a manipulated AI can still misuse anything you have enabled, within those limits. Enable the least you need.
+- **Approval dialogs only help if you read them.** They show the full action; Deny is the default.
+- **Web forms can leak data without a submit.** Some application sites autosave drafts as you type, so filled
+  values may reach the site even if you deny the final submission. Submit detection is a heuristic (submit buttons
+  and "Submit/Send/Confirm"-style labels); an unusual site could submit through another control.
+- **Redaction is heuristic.** One-time-code and sign-in-link hiding catches common formats, not all.
+- **Same-user malware is out of scope.** Anything running as your macOS user can read the token file and the
+  saved browser logins, just as it could read your own browser profile.
+- **`sandbox-exec` is deprecated by Apple.** It still works on current macOS and the doctor probes it, but Apple
+  could change it.
+- **Not audited.** This is a personal project that hasn't had an independent security review.
+
+## Known issues
+
+- **Refresh after changes.** AI clients cache tool lists. After changing switches or upgrading, restart the server
+  and refresh the connector (in ChatGPT, sometimes disconnect and reconnect).
+- **Tunnel log warnings.** OpenAI's tunnel sends a `server/discover` request that LocalBridge doesn't implement;
+  the resulting 400 warnings in the tunnel log are harmless.
+- **Reply field names.** Through the ChatGPT tunnel, a tool reply with a top-level `content` key arrived as `{}`.
+  `read_file` therefore returns its text in `text`.
+- **Mail** searches subjects, senders and previews, not full bodies. Bodies Mail hasn't downloaded come back as
+  headers plus preview. Gmail messages may show the "All Mail" mailbox.
+- **Messages** shows phone numbers instead of names without Contacts access; sending by name needs it too.
+- **Web**: careers pages hosted on a company's own domain need that domain in `allowed_sites`. CAPTCHAs, 2FA
+  and logins are always manual. There's no tool to delete a saved login yet: remove its folder under
+  `$LOCALBRIDGE_HOME/web/sessions`.
+
+## Development
+
+```bash
+.venv/bin/python -m pytest -q                                              # functional + security suite
+LOCALBRIDGE_LIVE=1 .venv/bin/python -m pytest tests/test_live_eventkit.py  # real Calendar/Reminders CRUD (cleans up)
+```
+
+The web tests start a real headless Chromium against a local test page (skipped if Playwright isn't installed).
+`AGENTS.md` lists the security invariants every change must keep.
+
+## License
+
+[MIT](LICENSE)

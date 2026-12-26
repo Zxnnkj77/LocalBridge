@@ -1,0 +1,46 @@
+# LocalBridge: notes for coding agents
+
+LocalBridge is a free, open-source MCP server that gives AI assistants access to a Mac: files, Calendar,
+Reminders, Git, LaTeX and sandboxed Python. ChatGPT reaches it through OpenAI's Secure MCP Tunnel over HTTP;
+Claude Desktop and Claude Code use stdio. Read README.md first.
+
+## Layout
+- `localbridge/server.py`: CLI (`serve`, `doctor`, `tools`, `token`, `init`, `permissions`) and server build.
+- `localbridge/registry.py`: `@tool(tier, annotations, local_only=False)`. Tiers: ping < read < write < exec.
+- `localbridge/security.py`: `resolve()` path sandbox, `project_path()`, `confirm()`, `sandbox_profile()` / `run_sandboxed()`, audit log.
+- `localbridge/http.py`: token middleware, pre-flight `security_checks()`, `run_http()`.
+- `localbridge/config.py`: config at `$LOCALBRIDGE_HOME/config.json` (default `~/.localbridge`).
+- `localbridge/tools/*.py`: tools. Each module registers on import; add new modules to `load_tool_modules()` in server.py.
+- `tests/`: pytest. `conftest.py` isolates state via LOCALBRIDGE_HOME; the `sandbox` and `git_project` fixtures give temp roots.
+
+## Security invariants (never break these)
+1. Every filesystem path from a tool argument goes through `security.resolve()` (pass `write=True` for writes)
+   or `security.project_path()`. Never `open()` or `Path()` a raw argument.
+2. Destructive or irreversible actions call `security.confirm()` and return its preview when it returns a dict.
+3. New tools pick the lowest correct tier and correct annotations (READ_ONLY / WRITE / DESTRUCTIVE).
+   Anything that launches apps or opens URLs is `local_only=True`. The one approved exception is
+   `tools/web.py` (owner's decision, 2026-12): a separate Playwright profile, site allowlist, local-network
+   block, no AI-supplied JavaScript, no password typing, upload-folder only, a Mac dialog on every form
+   submission and a daily cap. Keep all of those if you change it.
+4. No unrestricted shell. Any subprocess uses a fixed argv (never `shell=True`) built from validated input, with
+   arguments that can't start with `-`. Running user-supplied code is only allowed via `run_sandboxed()`.
+5. Never weaken: HTTP binding to 127.0.0.1, the token middleware, Origin/Host checks, `DEFAULT_DENIED` /
+   `DENIED_NAMES`, or the doctor checks. Don't log secrets or file contents.
+6. Never read, print or commit `~/.localbridge*/http_token`, Keychain items, or API keys.
+
+## Conventions
+- Python 3.11, `from __future__ import annotations`, type hints. Tool docstrings are what the model sees:
+  say what the tool does, the argument formats (ISO dates, `~` paths), and limits.
+- Return small JSON-able dicts. Cap large outputs. Raise `ValueError` / `PermissionError` with a helpful message.
+- macOS APIs: prefer PyObjC frameworks (EventKit-style) over AppleScript when they exist; use AppleScript via
+  `osascript` only with fixed scripts and arguments passed as `argv`, never string-interpolated.
+
+## Verify before you finish
+```bash
+.venv/bin/python -m pytest -q                       # must be fully green
+.venv/bin/localbridge tools --http --tier read      # check tier placement of new tools
+LOCALBRIDGE_HOME=/tmp/lb-doctor-check .venv/bin/localbridge doctor --tier read   # in a throwaway state dir
+```
+Add tests for every new tool: functionality plus at least one security test (path escape, tier placement,
+confirmation, or injection). Don't touch the running servers (ports 18765/18766) or files in `~/.localbridge*`.
+End with a short summary: files changed, new tools with tiers, test results, anything left undone.

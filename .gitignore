@@ -1,0 +1,47 @@
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+pip-wheel-metadata/
+
+# Test, lint and coverage caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+test-results/
+playwright-report/
+
+# LocalBridge state: never commit config, tokens, logs or browser logins
+.localbridge*/
+http_token
+tunnel_id
+config.json
+*.log
+*.pid
+*.bak
+*.bak-*
+web/
+sessions/
+applications.jsonl
+audit.log
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

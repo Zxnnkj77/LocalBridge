@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "localbridge"
+version = "0.1.0"
+description = "A free, open-source MCP server that gives AI assistants controlled access to your Mac: files, Calendar, Reminders, Notes, Messages, Mail, Git, LaTeX, sandboxed Python and a job-application browser."
+readme = "README.md"
+license = { text = "MIT" }
+classifiers = ["Operating System :: MacOS", "Programming Language :: Python :: 3", "License :: OSI Approved :: MIT License"]
+requires-python = ">=3.10"
+dependencies = [
+  "mcp>=1.20,<2",
+  "pypdf>=4",
+  "python-docx>=1",
+  "pyobjc-framework-Contacts>=10; sys_platform == 'darwin'",
+  "pyobjc-framework-EventKit>=10; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+web = ["playwright>=1.49"]
+
+[project.scripts]
+localbridge = "localbridge.server:main"
+
+[tool.setuptools.packages.find]
+include = ["localbridge*"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
