@@ -112,7 +112,8 @@ def _app_checks() -> None:
             print("✓ Playwright installed for web tools")
         sites = "any site" if config.web_allow_any_site else ", ".join(config.web_allowed_sites) or "none"
         print(f"  web sites: {sites}; uploads from {config.web_upload_folder}; "
-              f"{config.web_max_submits_per_day} submissions/day")
+              f"{config.web_max_submits_per_day} submissions/day; draft saves without approval on: "
+              f"{', '.join(config.web_draft_save_sites) or 'none'}")
     probes = (
         (config.allow_messages_send, "Messages", 'tell application "/System/Applications/Messages.app" to count of accounts'),
         (config.allow_notes, "Notes", 'tell application "/System/Applications/Notes.app" to count of folders'),

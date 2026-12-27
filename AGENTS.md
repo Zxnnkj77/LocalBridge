@@ -21,7 +21,9 @@ Claude Desktop and Claude Code use stdio. Read README.md first.
    Anything that launches apps or opens URLs is `local_only=True`. The one approved exception is
    `tools/web.py` (owner's decision, 2026-12): a separate Playwright profile, site allowlist, local-network
    block, no AI-supplied JavaScript, no password typing, upload-folder only, a Mac dialog on every form
-   submission and a daily cap. Keep all of those if you change it.
+   submission and a daily cap. Keep all of those if you change it. The only clicks that skip the dialog are
+   draft saves on `web.draft_save_sites` and eligibility attestations on `web.auto_certify_eligibility_sites`
+   that pass every check in `classify_click`; uncertain means "final".
 4. No unrestricted shell. Any subprocess uses a fixed argv (never `shell=True`) built from validated input, with
    arguments that can't start with `-`. Running user-supplied code is only allowed via `run_sandboxed()`.
 5. Never weaken: HTTP binding to 127.0.0.1, the token middleware, Origin/Host checks, `DEFAULT_DENIED` /

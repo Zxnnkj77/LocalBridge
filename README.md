@@ -87,7 +87,11 @@ server and refresh the tool list in your AI client:
     "allowed_sites": ["greenhouse.io", "lever.co", "ashbyhq.com", "myworkdayjobs.com", "workday.com"],
     "allow_any_site": false,
     "upload_folder": "~/Documents/Job",
-    "max_submits_per_day": 30
+    "max_submits_per_day": 30,
+    "draft_save_sites": [],      // sites where Save / Next buttons may save drafts without a dialog
+    "max_draft_saves_per_day": 200,
+    "auto_certify_eligibility_sites": [],  // sites where eligibility attestations (citizenship/age) are clicked for you
+    "max_certifications_per_day": 50
   },
   "messages": { "redact_codes": true }  // hide one-time codes and sign-in links in Messages and Mail
 }
@@ -117,8 +121,21 @@ in that window; the AI uses `web_open`, `web_read` (fields with refs + page text
 - Only sites in `web.allowed_sites` (subdomains included) can be opened or read. `allow_any_site` lifts that.
 - This Mac and private/local network addresses are blocked for every request, whatever the allowlist.
 - No tool runs AI-written JavaScript; password fields can't be filled; uploads only from `web.upload_folder`.
-- A click that submits a form first shows a dialog on the Mac with the site and every filled field (Deny is the
-  default). Submissions are logged to `web/applications.jsonl` and capped per day.
+- Final or irreversible steps (submitting, sending or requesting recommendations, certify, sign, pay, delete…) first
+  show a dialog on the Mac with the site and every filled field (Deny is the default). They're logged to
+  `web/applications.jsonl` and capped per day.
+- **Draft saves** skip the dialog only on sites you list in `web.draft_save_sites`, and only when every check passes:
+  https page, a Save / Save and continue / Next / Back label, no final-step words in the button's label, id or name,
+  the form posted to the same site at an address without final-step words, and a page that isn't a review, submit,
+  recommendation, certification or payment page. Anything else asks you. Each save is logged to
+  `web/drafts.jsonl`, capped per day, and the reply says whether it was saved (from the save request's status and
+  any error message on the page).
+- **Eligibility certifications** (e.g. "I certify that I am a U.S. citizen or permanent resident and at least 18")
+  that some sites require before creating an application skip the dialog only on sites in
+  `web.auto_certify_eligibility_sites`, only when the button or its dialog/form mentions eligibility, and never
+  when anything around it mentions submitting, review, recommendations, signatures, payment or the accuracy of the
+  application. These attest facts on your behalf: only enable it if they're true for you. Each one is logged to
+  `web/certifications.jsonl` and capped per day.
 - Automating some sites (e.g. LinkedIn) may break their terms; that's why they aren't in the default list.
 
 ## Connecting an AI client
@@ -193,8 +210,9 @@ Read these before connecting a cloud AI.
   a manipulated AI can still misuse anything you have enabled, within those limits. Enable the least you need.
 - **Approval dialogs only help if you read them.** They show the full action; Deny is the default.
 - **Web forms can leak data without a submit.** Some application sites autosave drafts as you type, so filled
-  values may reach the site even if you deny the final submission. Submit detection is a heuristic (submit buttons
-  and "Submit/Send/Confirm"-style labels); an unusual site could submit through another control.
+  values may reach the site even if you deny the final submission. Telling draft saves from final steps is
+  heuristic (labels, ids, form destination, page); an unusual site could hide a final step behind a Save button,
+  so only list sites you trust in `draft_save_sites`.
 - **Redaction is heuristic.** One-time-code and sign-in-link hiding catches common formats, not all.
 - **Same-user malware is out of scope.** Anything running as your macOS user can read the token file and the
   saved browser logins, just as it could read your own browser profile.

@@ -83,6 +83,10 @@ class Config:
     web_upload_folder: Path = field(default_factory=lambda: _path("~/Documents/Job"))
     web_max_submits_per_day: int = 30
     web_headless: bool = False
+    web_draft_save_sites: list[str] = field(default_factory=list)
+    web_max_draft_saves_per_day: int = 200
+    web_auto_certify_eligibility_sites: list[str] = field(default_factory=list)
+    web_max_certifications_per_day: int = 50
     allow_music: bool = False
     messages_redact_codes: bool = True
     max_read_chars: int = 100_000
@@ -108,6 +112,18 @@ class Config:
         sites = web.get("allowed_sites", DEFAULT_WEB_SITES)
         if not isinstance(sites, list) or not all(isinstance(x, str) and _SITE.fullmatch(x.lower()) for x in sites):
             raise ValueError('web.allowed_sites must be a list of domain names like "greenhouse.io"')
+        drafts = web.get("draft_save_sites", [])
+        if not isinstance(drafts, list) or not all(isinstance(x, str) and _SITE.fullmatch(x.lower()) for x in drafts):
+            raise ValueError('web.draft_save_sites must be a list of domain names like "wdts.orau.gov"')
+        draft_cap = web.get("max_draft_saves_per_day", 200)
+        if type(draft_cap) is not int or not 0 <= draft_cap <= 2000:
+            raise ValueError("web.max_draft_saves_per_day must be an integer 0–2000")
+        certify = web.get("auto_certify_eligibility_sites", [])
+        if not isinstance(certify, list) or not all(isinstance(x, str) and _SITE.fullmatch(x.lower()) for x in certify):
+            raise ValueError('web.auto_certify_eligibility_sites must be a list of domain names like "etap.nsf.gov"')
+        certify_cap = web.get("max_certifications_per_day", 50)
+        if type(certify_cap) is not int or not 0 <= certify_cap <= 500:
+            raise ValueError("web.max_certifications_per_day must be an integer 0–500")
         submits = web.get("max_submits_per_day", 30)
         if type(submits) is not int or not 0 <= submits <= 500:
             raise ValueError("web.max_submits_per_day must be an integer 0–500")
@@ -146,6 +162,10 @@ class Config:
             web_upload_folder=_path(web.get("upload_folder", "~/Documents/Job")),
             web_max_submits_per_day=submits,
             web_headless=web.get("headless") is True,
+            web_draft_save_sites=[x.lower() for x in drafts],
+            web_max_draft_saves_per_day=draft_cap,
+            web_auto_certify_eligibility_sites=[x.lower() for x in certify],
+            web_max_certifications_per_day=certify_cap,
             allow_music=data.get("allow_music") is True,
             messages_redact_codes=messages.get("redact_codes") is not False,
             max_read_chars=int(data.get("max_read_chars", 100_000)),
