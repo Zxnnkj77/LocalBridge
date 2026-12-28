@@ -28,6 +28,10 @@ Claude Desktop and Claude Code use stdio. Read README.md first.
    pipe only), the tab-group extension limited to `tabs` + `tabGroups` with no content scripts or host access,
    `submitted` true only for a confirmed submission, and draft backups that skip `sensitive_field` values,
    restore only into empty fields and stay 0600 under `$LOCALBRIDGE_HOME/web/drafts`.
+   `web_request_site` is the only tool that writes config.json: it appends one validated domain to
+   `web.allowed_sites` after a forced Mac dialog (or, only with `web.auto_allow_platforms`, for an employer subdomain
+   of `JOB_PLATFORMS`), refuses local addresses and `SHARED_HOSTS`, and is rate-limited. Never let an AI or agent
+   approve these requests.
 4. No unrestricted shell. Any subprocess uses a fixed argv (never `shell=True`) built from validated input, with
    arguments that can't start with `-`. Running user-supplied code is only allowed via `run_sandboxed()`.
 5. Never weaken: HTTP binding to 127.0.0.1, the token middleware, Origin/Host checks, `DEFAULT_DENIED` /

@@ -469,3 +469,123 @@ def test_live_installed_chrome(lb, monkeypatch):
     assert (lb.dir / "profiles" / "workspace-chrome").is_dir()
     r = _refs(web.web_read(tab_id=t["tab_id"]))
     assert web.web_fill({r["Full name"]: "Jane"}, tab_id=t["tab_id"])["checks"][r["Full name"]]["verified"]
+
+
+# ------------------------------------------------------------------ asking the user to allow a site
+
+@pytest.fixture
+def requests_(tmp_path, monkeypatch):
+    from localbridge import config as settings
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"allow_web": True, "approval": {"mode": "dialog"},
+                               "web": {"allowed_sites": ["greenhouse.io"], "upload_folder": "~/Job"}}, indent=2))
+    cfg.chmod(0o600)
+    monkeypatch.setattr(settings, "CONFIG_PATH", cfg)
+    monkeypatch.setattr(web, "_config_seen", [web._config_stamp()])
+    monkeypatch.setattr(web, "WEB_DIR", tmp_path / "web")
+    for k, v in {"web_allowed_sites": ["greenhouse.io"], "web_allow_any_site": False,
+                 "web_auto_allow_platforms": False, "approval_mode": "dialog"}.items():
+        monkeypatch.setattr(config, k, v)
+    checked: list[str] = []
+
+    def fake_checks(domain):  # no network in tests
+        checked.append(domain)
+        return {"public_dns": domain != "nowhere.example", "redirects": ["login.example.net"], "https": True,
+                "status": 200, "title": "Careers"}
+
+    monkeypatch.setattr(web, "site_checks", fake_checks)
+    dialogs, answer = [], ["Allow"]
+
+    def fake_run(argv, **kw):
+        if argv and argv[0] == "/usr/bin/osascript":
+            dialogs.append(argv)
+            return subprocess.CompletedProcess(argv, 0, answer[0], "")
+        raise AssertionError(f"unexpected subprocess {argv[:2]}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return SimpleNamespace(cfg=cfg, dialogs=dialogs, answer=answer, checked=checked)
+
+
+def test_normalize_and_refuse_domains():
+    assert web.normalize_domain("https://WWW.Jobs.Acme.com/careers?x=1") == "jobs.acme.com"
+    assert web.normalize_domain("acme.tal.net") == "acme.tal.net"
+    for bad in ("", "localhost", "acme", "http://", "a b.com", "javascript:alert(1)"):
+        with pytest.raises(ValueError):
+            web.normalize_domain(bad)
+    assert web.site_refusal("evil.github.io") and web.site_refusal("x.s3.amazonaws.com")
+    assert web.site_refusal("printer.local") and web.site_refusal("co.uk")
+    assert web.site_refusal("acme.tal.net") is None and web.site_refusal("acme.com") is None
+    assert web.job_platform("acme.fa.oraclecloud.com") and web.job_platform("acme.fa.us2.oraclecloud.com")
+    assert web.job_platform("acme.tal.net") == "tal.net"
+    assert web.job_platform("tal.net") is None and web.job_platform("oraclecloud.com") is None
+    assert web.job_platform("bucket.objectstorage.oraclecloud.com") is None and web.job_platform("acme.com") is None
+
+
+def test_request_site_approved_works_without_restart(requests_):
+    with pytest.raises(PermissionError, match="web_request_site"):
+        web.check_url("https://careers.acme.com/apply")
+    out = web.web_request_site("https://careers.acme.com/apply/123", "Acme 2027 intern application")
+    assert out["added"] and out["how"] == "approved by the user" and "login.example.net" in out["note"]
+    assert web.check_url("https://jobs.careers.acme.com/x")  # subdomains too, immediately
+    data = json.loads(requests_.cfg.read_text())
+    assert data["web"]["allowed_sites"] == ["greenhouse.io", "careers.acme.com"]
+    assert data["web"]["upload_folder"] == "~/Job" and data["approval"] == {"mode": "dialog"}  # rest kept
+    assert stat.S_IMODE(requests_.cfg.stat().st_mode) == 0o600
+    shown = requests_.dialogs[0][-2]
+    assert "careers.acme.com" in shown and "written by the AI" in shown and "Acme 2027 intern" in shown
+    assert "not covered: login.example.net" in shown
+    again = web.web_request_site("careers.acme.com", "again")
+    assert again["already_allowed"] and len(requests_.dialogs) == 1
+
+
+def test_request_site_denied_changes_nothing(requests_):
+    before = requests_.cfg.read_text()
+    requests_.answer[0] = "Deny"
+    with pytest.raises(PermissionError):
+        web.web_request_site("evil-careers.com", "please")
+    assert requests_.cfg.read_text() == before and "evil-careers.com" not in config.web_allowed_sites
+    log = (web.WEB_DIR / "site_requests.jsonl").read_text()
+    assert '"result": "denied"' in log
+
+
+def test_request_site_refusals_never_reach_the_dialog(requests_):
+    for domain, match in (("evil.github.io", "shared hosting"), ("printer.local", "local"),
+                          ("nowhere.example", "public internet")):
+        with pytest.raises((PermissionError, ValueError), match=match):
+            web.web_request_site(domain, "x")
+    with pytest.raises(ValueError, match="reason"):
+        web.web_request_site("acme.com", "  ")
+    assert not requests_.dialogs and json.loads(requests_.cfg.read_text())["web"]["allowed_sites"] == ["greenhouse.io"]
+
+
+def test_job_platforms_only_skip_the_dialog_when_turned_on(requests_, monkeypatch):
+    web.web_request_site("acme.tal.net", "Acme internship application")
+    assert len(requests_.dialogs) == 1  # off by default: still asks
+    monkeypatch.setattr(config, "web_auto_allow_platforms", True)
+    out = web.web_request_site("acme.fa.oraclecloud.com", "Acme internship application")
+    assert out["added"] and "job platform" in out["how"] and len(requests_.dialogs) == 1
+    web.web_request_site("random-shop.com", "x")  # not a platform: dialog
+    assert len(requests_.dialogs) == 2
+    requests_.answer[0] = "Deny"  # oraclecloud.com outside Oracle Recruiting isn't a platform: asks, user denies
+    with pytest.raises(PermissionError):
+        web.web_request_site("objectstorage.oraclecloud.com", "x")
+    assert len(requests_.dialogs) == 3 and "objectstorage.oraclecloud.com" not in config.web_allowed_sites
+
+
+def test_request_site_hourly_cap(requests_, monkeypatch):
+    monkeypatch.setattr(web, "MAX_SITE_REQUESTS_PER_HOUR", 2)
+    web.web_request_site("a-careers.com", "x")
+    web.web_request_site("b-careers.com", "x")
+    with pytest.raises(PermissionError, match="per hour"):
+        web.web_request_site("c-careers.com", "x")
+    assert len(requests_.dialogs) == 2
+
+
+def test_manual_config_edits_apply_without_restart(requests_):
+    data = json.loads(requests_.cfg.read_text())
+    data["web"]["allowed_sites"].append("apply.workable.com")
+    requests_.cfg.write_text(json.dumps(data))
+    assert web.check_url("https://apply.workable.com/acme/j/123")
+    requests_.cfg.write_text("{ broken json")  # a half-finished edit keeps the current list
+    assert web.check_url("https://apply.workable.com/acme/j/123")

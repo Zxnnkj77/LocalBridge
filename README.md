@@ -31,7 +31,7 @@ anything above it. App tools also need their switch (see [Configuration](#config
 |---|---|
 | `ping` | `ping` |
 | `read` | `get_current_context`, `list_directory`, `read_file`, `search_files`, `recent_files`, `get_file_info`, `list_calendars`, `get_events`, `list_reminder_lists`, `get_reminders`, `list_projects`, `git_status`, `git_diff`, `git_log`; with switches: `list_note_folders`, `search_notes`, `read_note`, `list_chats`, `read_chat`, `search_messages`, `list_mailboxes`, `search_mail`, `read_email`, `now_playing`, `list_playlists`, `search_library`, `web_read`, `web_screenshot`, `web_tabs`, `web_check_submission`, `web_sessions`, `list_applications` |
-| `write` | `write_file`, `create_folder`, `move_file`, `copy_file`, `trash_file`, `create_event`, `update_event`, `delete_event`, `create_reminder`, `update_reminder`, `delete_reminder`, `git_add`, `git_commit`, `git_branch`, `compile_latex`; with switches: `create_note`, `append_to_note`, `send_message`, `send_email`, `music_control`, `play`, `web_open`, `web_fill`, `web_upload`, `web_click`, `web_show`, `web_close`, `web_group`, `web_resize`, `web_zoom`, `web_scroll`, `web_reopen`, `web_restore` |
+| `write` | `write_file`, `create_folder`, `move_file`, `copy_file`, `trash_file`, `create_event`, `update_event`, `delete_event`, `create_reminder`, `update_reminder`, `delete_reminder`, `git_add`, `git_commit`, `git_branch`, `compile_latex`; with switches: `create_note`, `append_to_note`, `send_message`, `send_email`, `music_control`, `play`, `web_open`, `web_fill`, `web_upload`, `web_click`, `web_show`, `web_close`, `web_group`, `web_resize`, `web_zoom`, `web_scroll`, `web_reopen`, `web_restore`, `web_request_site` |
 | `exec` | `run_python_script` |
 | local only | `open_file` (never exposed over HTTP) |
 
@@ -97,7 +97,8 @@ server and refresh the tool list in your AI client:
     "tab_groups": true,          // colored native tab groups (bundled Chromium)
     "draft_backup": true,        // back up answers on this Mac so a restart doesn't lose them
     "auto_restore": true,        // put backed-up answers back into empty fields when the page opens again
-    "draft_backup_days": 30
+    "draft_backup_days": 30,
+    "auto_allow_platforms": false  // web_request_site adds employer subdomains of known job platforms without a dialog
   },
   "messages": { "redact_codes": true }  // hide one-time codes and sign-in links in Messages and Mail
 }
@@ -133,6 +134,7 @@ yourself in the window. The AI uses:
 | `web_resize`, `web_zoom`, `web_scroll` | make a page (e.g. a CAPTCHA) fit: window size or maximize, page zoom 0.3–2, scrolling |
 | `web_check_submission`, `list_applications` | what happened to approved submissions |
 | `web_reopen`, `web_restore` | bring tabs and backed-up answers back after a restart |
+| `web_request_site` | ask you to allow a new site: automatic checks, then one click in a Mac dialog |
 | `web_sessions` | session labels, upload folder, browser, recently blocked requests |
 
 Every web tool takes an optional `tab_id`; without it, a `session`'s most recently used tab is used, so older
@@ -165,6 +167,18 @@ prompts that only pass `session` keep working.
   buttons that belong to a CAPTCHA (e.g. `h-captcha-response`, "I'm not a robot") can't be filled or clicked.
 - Playwright talks to the browser over a private pipe: no remote-debugging port is opened.
 - Only sites in `web.allowed_sites` (subdomains included) can be opened or read. `allow_any_site` lifts that.
+- **Adding a site takes one click.** When an application needs a new site, the AI calls `web_request_site` with the
+  domain and a reason. LocalBridge checks it (public address, https, where the front page redirects) and shows a Mac
+  dialog with the checks, the redirects that the approval wouldn't cover, and the AI's reason marked as written by
+  the AI. Allow adds it to `config.json` and it works immediately. Local addresses, whole country domains and shared
+  hosting where anyone can make pages (`github.io`, `amazonaws.com`, `vercel.app`, …) are refused before any dialog;
+  requests are capped at 10 an hour and logged to `web/site_requests.jsonl`. With `"auto_allow_platforms": true`,
+  an employer's subdomain on a known job platform (Oracle Recruiting `*.fa.*.oraclecloud.com`, Taleo, iCIMS,
+  Workable, SuccessFactors, Jobvite, `tal.net`, BambooHR, Workday, Greenhouse, Lever, Ashby, SmartRecruiters, …) is
+  added without a dialog; the platforms themselves never are. Edits you make to `web.allowed_sites` by hand also take
+  effect without a restart (other settings still need one).
+  An AI reviewer approving another AI's request was considered and rejected: a page that can trick one AI into
+  asking can trick the reviewer the same way, so the decision stays with you.
 - This Mac and private/local network addresses are blocked for every request, whatever the allowlist.
 - No tool runs AI-written JavaScript; password fields can't be filled; uploads only from `web.upload_folder`.
 - Final or irreversible steps (submitting, sending or requesting recommendations, certify, sign, pay, delete…) first

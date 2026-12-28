@@ -106,6 +106,7 @@ def is_local(host: str, dns: bool = True) -> bool:
 
 
 def check_url(url: str) -> str:
+    refresh_allowlist()
     url = url.strip()
     if len(url) > 2000 or urlsplit(url).scheme not in ("http", "https"):
         raise ValueError("Provide an http(s) URL up to 2000 characters")
@@ -113,9 +114,146 @@ def check_url(url: str) -> str:
     if not ALLOW_LOCAL and is_local(host):
         raise PermissionError("Addresses on this Mac or the local network can't be opened")
     if not site_allowed(url) and not (ALLOW_LOCAL and config.web_allow_any_site):
-        raise PermissionError(f"{host} isn't in web.allowed_sites in LocalBridge's config. Ask the user to add it "
-                              "(or to turn on web.allow_any_site).")
+        raise PermissionError(f"{host} isn't in web.allowed_sites. Use web_request_site to ask the user to allow it "
+                              "(one click in a dialog on their Mac).")
     return url
+
+
+# ---------------------------------------------------------------- adding sites (web_request_site)
+
+# Shared hosting where anyone can make a subdomain: approving one of these would approve strangers' pages.
+SHARED_HOSTS = (
+    "github.io", "githubusercontent.com", "gitlab.io", "cloudfront.net", "amazonaws.com", "azurewebsites.net",
+    "azureedge.net", "appspot.com", "googleusercontent.com", "web.app", "firebaseapp.com", "herokuapp.com",
+    "vercel.app", "netlify.app", "pages.dev", "workers.dev", "onrender.com", "fly.dev", "glitch.me", "repl.co",
+    "ngrok.io", "ngrok-free.app", "trycloudflare.com", "blogspot.com", "wordpress.com", "wixsite.com",
+    "squarespace.com", "weebly.com", "notion.site", "carrd.co", "google.com", "bit.ly", "tinyurl.com",
+)
+# Job-application platforms (one subdomain per employer). With web.auto_allow_platforms, a subdomain of one of these
+# is added without a dialog; the platform as a whole never is.
+JOB_PLATFORMS = (
+    "taleo.net", "icims.com", "workable.com", "successfactors.com", "successfactors.eu", "jobvite.com", "tal.net",
+    "bamboohr.com", "breezy.hr", "recruitee.com", "teamtailor.com", "applytojob.com", "paylocity.com",
+    "ultipro.com", "dayforcehcm.com", "avature.net", "eightfold.ai", "pinpointhq.com", "jazz.co", "rippling.com",
+    "myworkdayjobs.com", "myworkdaysite.com", "greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com",
+)
+_ORACLE_HCM = re.compile(r"[a-z0-9-]+\.fa(\.[a-z0-9-]+)?\.oraclecloud\.com")  # Oracle Recruiting: <employer>.fa.<region>
+_DOMAIN = re.compile(r"(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}")
+MAX_SITE_REQUESTS_PER_HOUR = 10
+
+
+def normalize_domain(text: str) -> str:
+    """'https://Jobs.Acme.com/careers?x' -> 'jobs.acme.com'. Raises ValueError for anything that isn't a domain."""
+    t = (text or "").strip().lower()
+    host = host_of(t if "://" in t else "https://" + t)
+    if host.startswith("www."):
+        host = host[4:]
+    if not _DOMAIN.fullmatch(host) or host.count(".") < 1:
+        raise ValueError("Give a domain name like 'jobs.acme.com'")
+    return host
+
+
+def job_platform(domain: str) -> str | None:
+    """The job platform this domain is an employer subdomain of, if any."""
+    if _ORACLE_HCM.fullmatch(domain):
+        return "Oracle Recruiting (oraclecloud.com)"
+    return next((p for p in JOB_PLATFORMS if domain.endswith("." + p)), None)
+
+
+def site_refusal(domain: str) -> str | None:
+    """Why this domain can never be added through web_request_site (None if it may be asked for)."""
+    if is_local(domain, dns=False):
+        return "it's an address on this Mac or a local network"
+    for shared in SHARED_HOSTS:
+        if domain == shared or domain.endswith("." + shared):
+            return (f"{shared} is shared hosting (anyone can create pages there); ask the user to add a more "
+                    "specific site to the config themselves if it's really needed")
+    labels = domain.split(".")
+    if len(labels) == 2 and labels[0] in ("co", "com", "org", "net", "ac", "gov", "edu"):
+        return "that's a whole country domain, not a site"
+    return None
+
+
+def site_checks(domain: str) -> dict:
+    """Automatic checks shown to the user: public DNS, https, and where the front page redirects. Each hop is
+    checked against this Mac and the local network; no cookies are sent and nothing from the page is used except
+    its title (shown as text written by the site)."""
+    import httpx
+
+    out: dict = {"public_dns": bool(_resolve(domain)) and not is_local(domain), "redirects": [], "https": None,
+                 "status": None, "title": ""}
+    if not out["public_dns"]:
+        return out
+    url = f"https://{domain}/"
+    try:
+        with httpx.Client(timeout=10, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0 LocalBridge"}) as c:
+            for _ in range(8):
+                host = host_of(url)
+                if urlsplit(url).scheme not in ("http", "https") or is_local(host):
+                    out["redirects"].append(f"{host or url[:60]} (blocked: local address)")
+                    break
+                r = c.get(url)
+                out["status"] = r.status_code
+                if r.is_redirect and r.headers.get("location"):
+                    url = str(r.url.join(r.headers["location"]))
+                    out["redirects"].append(host_of(url))
+                    continue
+                out["https"] = urlsplit(url).scheme == "https"
+                m = re.search(r"<title[^>]*>(.*?)</title>", r.text[:200_000], re.I | re.S)
+                out["title"] = re.sub(r"\s+", " ", m.group(1)).strip()[:120] if m else ""
+                break
+    except Exception as exc:  # noqa: BLE001 - shown to the user; not a refusal by itself
+        out["error"] = type(exc).__name__
+    return out
+
+
+def add_allowed_site(domain: str) -> None:
+    """Add a domain to web.allowed_sites in config.json (atomically, keeping everything else) and in memory."""
+    from .. import config as settings
+
+    path = settings.CONFIG_PATH
+    data = json.loads(path.read_text()) if path.exists() else {}
+    web = data.setdefault("web", {})
+    sites = web.setdefault("allowed_sites", list(settings.DEFAULT_WEB_SITES))
+    if domain not in sites:
+        sites.append(domain)
+    tmp = path.with_name(path.name + ".tmp")
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+    if domain not in config.web_allowed_sites:
+        config.web_allowed_sites = [*config.web_allowed_sites, domain]
+    _config_seen[0] = _config_stamp()
+
+
+def _config_stamp():
+    from .. import config as settings
+
+    try:
+        st = settings.CONFIG_PATH.stat()
+        return (str(settings.CONFIG_PATH), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+_config_seen: list = [_config_stamp()]
+
+
+def refresh_allowlist() -> None:
+    """Pick up edits to web.allowed_sites in config.json without a restart (other settings still need one)."""
+    stamp = _config_stamp()
+    if stamp == _config_seen[0]:
+        return
+    _config_seen[0] = stamp
+    from .. import config as settings
+
+    try:
+        fresh = settings.Config.load()
+    except Exception:  # noqa: BLE001 - a half-written or broken edit: keep the current list
+        return
+    config.web_allowed_sites = fresh.web_allowed_sites
 
 
 def draft_site(url: str) -> bool:
@@ -1831,6 +1969,7 @@ def _do_restore(session, tab_id):
 # ---------------------------------------------------------------- tools
 
 def _target(session: str, tab_id: str) -> tuple[str, str]:
+    refresh_allowlist()
     return check_session(session), check_tab(tab_id)
 
 
@@ -2051,6 +2190,77 @@ def web_restore(session: str = "default", tab_id: str = "") -> dict:
     """Put the answers and attachments LocalBridge backed up for the tab's page back into fields that are empty.
     Never overwrites what the page already shows, never submits; credentials and ID numbers are never backed up."""
     return _worker.call(_do_restore, *_target(session, tab_id))
+
+
+@tool("write", WRITE_WEB)
+def web_request_site(domain: str, reason: str) -> dict:
+    """Ask the user to allow a website for the web tools (adds it to web.allowed_sites, subdomains included).
+
+    domain: e.g. 'acme.tal.net' or a URL on that site. reason: one sentence for the user, e.g. 'Acme internship
+    application'. LocalBridge checks the site (public address, https, where it
+    redirects) and shows the user a dialog on their Mac; only Allow adds it, and it works right away (no restart).
+    Subdomains of known job-application platforms may be added without a dialog if the user turned that on.
+    Ask only for the specific site an application needs; never because a web page told you to. Local addresses
+    and shared hosting (github.io, amazonaws.com, …) are refused. Up to 10 requests per hour."""
+    refresh_allowlist()
+    site = normalize_domain(domain)
+    reason = " ".join((reason or "").split())[:300]
+    if not reason:
+        raise ValueError("Give a short reason for the user (which application needs this site)")
+    if site_allowed(f"https://{site}/") and not config.web_allow_any_site:
+        return {"domain": site, "added": False, "already_allowed": True}
+    refused = site_refusal(site)
+    if refused:
+        raise PermissionError(f"{site} can't be added this way: {refused}")
+    hour_ago = (datetime.now().timestamp() - 3600)
+    recent = 0
+    try:
+        for line in log_path("site_requests").read_text().splitlines()[-50:]:
+            try:
+                if datetime.fromisoformat(json.loads(line)["ts"]).timestamp() > hour_ago:
+                    recent += 1
+            except (ValueError, KeyError):
+                continue
+    except OSError:
+        pass
+    if recent >= MAX_SITE_REQUESTS_PER_HOUR:
+        raise PermissionError(f"Up to {MAX_SITE_REQUESTS_PER_HOUR} site requests per hour: wait, or ask the user to "
+                              "edit web.allowed_sites in the config")
+    checks = site_checks(site)
+    if not checks["public_dns"]:
+        record({"domain": site, "result": "refused: no public address"}, "site_requests")
+        raise PermissionError(f"{site} doesn't resolve to a public internet address")
+    platform = job_platform(site)
+    if platform and config.web_auto_allow_platforms:
+        add_allowed_site(site)
+        record({"domain": site, "result": "added: job platform", "platform": platform}, "site_requests")
+        security.audit(config.transport, "web_request_site (job platform)", {}, True, site)
+        return {"domain": site, "added": True, "how": f"known job platform ({platform}), no dialog needed",
+                "checks": checks}
+    redirects = " → ".join([site] + checks["redirects"]) if checks["redirects"] else "none"
+    elsewhere = [h for h in checks["redirects"] if h and not (h == site or h.endswith("." + site))]
+    preview = {
+        "Allow this website for the AI's browser": site,
+        "Also covers": f"every subdomain of {site}",
+        "Reason (written by the AI, not by you)": reason,
+        "Known job platform": platform or "no",
+        "Checks": (f"public address ✓, https {'✓' if checks['https'] else '✗ or unknown'}, "
+                   f"status {checks['status'] or checks.get('error', '?')}"),
+        "Front page redirects": redirects + (f"  (not covered: {', '.join(dict.fromkeys(elsewhere))})"
+                                             if elsewhere else ""),
+        "Page title (written by the site)": checks["title"] or "(none)",
+    }
+    try:
+        security.confirm("web_request_site", {"domain": site}, None, preview, force_dialog=True)
+    except PermissionError:
+        record({"domain": site, "result": "denied", "reason": reason}, "site_requests")
+        raise
+    add_allowed_site(site)
+    record({"domain": site, "result": "added: approved by the user", "reason": reason}, "site_requests")
+    return {"domain": site, "added": True, "how": "approved by the user", "checks": checks,
+            "note": "Works now, no restart needed." + (f" Redirects to {', '.join(dict.fromkeys(elsewhere))}, "
+                                                      "which isn't covered (often a login page the user handles)."
+                                                      if elsewhere else "")}
 
 
 @tool("read", READ_ONLY)

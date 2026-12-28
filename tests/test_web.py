@@ -130,7 +130,7 @@ def test_tiers(tmp_path):
 
     read = {"web_read", "web_screenshot", "web_sessions", "list_applications", "web_tabs", "web_check_submission"}
     write = {"web_open", "web_fill", "web_upload", "web_click", "web_show", "web_close", "web_group", "web_resize",
-             "web_zoom", "web_scroll", "web_reopen", "web_restore"}
+             "web_zoom", "web_scroll", "web_reopen", "web_restore", "web_request_site"}
     assert not names("exec", []) & (read | write)
     assert names("read", ["allow_web"]) & (read | write) == read
     assert names("write", ["allow_web"]) & (read | write) == read | write

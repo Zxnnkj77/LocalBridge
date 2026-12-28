@@ -93,6 +93,7 @@ class Config:
     web_draft_backup: bool = True          # back up answers on this Mac so restarts don't lose them
     web_auto_restore: bool = True          # put backed-up answers back into empty fields when a page opens
     web_draft_backup_days: int = 30
+    web_auto_allow_platforms: bool = False  # web_request_site adds job-platform subdomains without a dialog
     allow_music: bool = False
     messages_redact_codes: bool = True
     max_read_chars: int = 100_000
@@ -187,6 +188,7 @@ class Config:
             web_draft_backup=web.get("draft_backup") is not False,
             web_auto_restore=web.get("auto_restore") is not False,
             web_draft_backup_days=backup_days,
+            web_auto_allow_platforms=web.get("auto_allow_platforms") is True,
             allow_music=data.get("allow_music") is True,
             messages_redact_codes=messages.get("redact_codes") is not False,
             max_read_chars=int(data.get("max_read_chars", 100_000)),
