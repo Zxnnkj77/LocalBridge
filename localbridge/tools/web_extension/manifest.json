@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "LocalBridge tab groups",
+  "version": "1.0",
+  "description": "Lets LocalBridge put its own browser tabs into colored tab groups. No access to page content.",
+  "permissions": ["tabs", "tabGroups"],
+  "background": {"service_worker": "background.js"}
+}

@@ -26,6 +26,9 @@ localbridge = "localbridge.server:main"
 
 [tool.setuptools.packages.find]
 include = ["localbridge*"]
+
+[tool.setuptools.package-data]
+"localbridge.tools" = ["web_extension/*.json", "web_extension/*.js"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]

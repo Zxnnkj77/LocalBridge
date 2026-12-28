@@ -87,6 +87,12 @@ class Config:
     web_max_draft_saves_per_day: int = 200
     web_auto_certify_eligibility_sites: list[str] = field(default_factory=list)
     web_max_certifications_per_day: int = 50
+    web_browser: str = "chromium"          # "chromium" (bundled with Playwright) or "chrome" (installed Google Chrome)
+    web_window_mode: str = "single"        # "single": one window, a tab per application; "per_session": old behavior
+    web_tab_groups: bool = True            # native colored tab groups (bundled Chromium only)
+    web_draft_backup: bool = True          # back up answers on this Mac so restarts don't lose them
+    web_auto_restore: bool = True          # put backed-up answers back into empty fields when a page opens
+    web_draft_backup_days: int = 30
     allow_music: bool = False
     messages_redact_codes: bool = True
     max_read_chars: int = 100_000
@@ -124,6 +130,15 @@ class Config:
         certify_cap = web.get("max_certifications_per_day", 50)
         if type(certify_cap) is not int or not 0 <= certify_cap <= 500:
             raise ValueError("web.max_certifications_per_day must be an integer 0–500")
+        browser = web.get("browser", "chromium")
+        if browser not in ("chromium", "chrome"):
+            raise ValueError('web.browser must be "chromium" or "chrome"')
+        window_mode = web.get("window_mode", "single")
+        if window_mode not in ("single", "per_session"):
+            raise ValueError('web.window_mode must be "single" or "per_session"')
+        backup_days = web.get("draft_backup_days", 30)
+        if type(backup_days) is not int or not 1 <= backup_days <= 365:
+            raise ValueError("web.draft_backup_days must be an integer 1–365")
         submits = web.get("max_submits_per_day", 30)
         if type(submits) is not int or not 0 <= submits <= 500:
             raise ValueError("web.max_submits_per_day must be an integer 0–500")
@@ -166,6 +181,12 @@ class Config:
             web_max_draft_saves_per_day=draft_cap,
             web_auto_certify_eligibility_sites=[x.lower() for x in certify],
             web_max_certifications_per_day=certify_cap,
+            web_browser=browser,
+            web_window_mode=window_mode,
+            web_tab_groups=web.get("tab_groups") is not False,
+            web_draft_backup=web.get("draft_backup") is not False,
+            web_auto_restore=web.get("auto_restore") is not False,
+            web_draft_backup_days=backup_days,
             allow_music=data.get("allow_music") is True,
             messages_redact_codes=messages.get("redact_codes") is not False,
             max_read_chars=int(data.get("max_read_chars", 100_000)),

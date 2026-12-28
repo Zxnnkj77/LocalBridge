@@ -23,7 +23,11 @@ Claude Desktop and Claude Code use stdio. Read README.md first.
    block, no AI-supplied JavaScript, no password typing, upload-folder only, a Mac dialog on every form
    submission and a daily cap. Keep all of those if you change it. The only clicks that skip the dialog are
    draft saves on `web.draft_save_sites` and eligibility attestations on `web.auto_certify_eligibility_sites`
-   that pass every check in `classify_click`; uncertain means "final".
+   that pass every check in `classify_click`; uncertain means "final". Also keep: CAPTCHAs are user-only
+   (CAPTCHA frames excluded from `_frames`, `_no_captcha` on fill/click), no remote-debugging port (Playwright's
+   pipe only), the tab-group extension limited to `tabs` + `tabGroups` with no content scripts or host access,
+   `submitted` true only for a confirmed submission, and draft backups that skip `sensitive_field` values,
+   restore only into empty fields and stay 0600 under `$LOCALBRIDGE_HOME/web/drafts`.
 4. No unrestricted shell. Any subprocess uses a fixed argv (never `shell=True`) built from validated input, with
    arguments that can't start with `-`. Running user-supplied code is only allowed via `run_sandboxed()`.
 5. Never weaken: HTTP binding to 127.0.0.1, the token middleware, Origin/Host checks, `DEFAULT_DENIED` /

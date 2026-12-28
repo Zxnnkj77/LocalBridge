@@ -30,8 +30,8 @@ anything above it. App tools also need their switch (see [Configuration](#config
 | Tier | Tools |
 |---|---|
 | `ping` | `ping` |
-| `read` | `get_current_context`, `list_directory`, `read_file`, `search_files`, `recent_files`, `get_file_info`, `list_calendars`, `get_events`, `list_reminder_lists`, `get_reminders`, `list_projects`, `git_status`, `git_diff`, `git_log`; with switches: `list_note_folders`, `search_notes`, `read_note`, `list_chats`, `read_chat`, `search_messages`, `list_mailboxes`, `search_mail`, `read_email`, `now_playing`, `list_playlists`, `search_library`, `web_read`, `web_screenshot`, `web_sessions`, `list_applications` |
-| `write` | `write_file`, `create_folder`, `move_file`, `copy_file`, `trash_file`, `create_event`, `update_event`, `delete_event`, `create_reminder`, `update_reminder`, `delete_reminder`, `git_add`, `git_commit`, `git_branch`, `compile_latex`; with switches: `create_note`, `append_to_note`, `send_message`, `send_email`, `music_control`, `play`, `web_open`, `web_fill`, `web_upload`, `web_click`, `web_show`, `web_close` |
+| `read` | `get_current_context`, `list_directory`, `read_file`, `search_files`, `recent_files`, `get_file_info`, `list_calendars`, `get_events`, `list_reminder_lists`, `get_reminders`, `list_projects`, `git_status`, `git_diff`, `git_log`; with switches: `list_note_folders`, `search_notes`, `read_note`, `list_chats`, `read_chat`, `search_messages`, `list_mailboxes`, `search_mail`, `read_email`, `now_playing`, `list_playlists`, `search_library`, `web_read`, `web_screenshot`, `web_tabs`, `web_check_submission`, `web_sessions`, `list_applications` |
+| `write` | `write_file`, `create_folder`, `move_file`, `copy_file`, `trash_file`, `create_event`, `update_event`, `delete_event`, `create_reminder`, `update_reminder`, `delete_reminder`, `git_add`, `git_commit`, `git_branch`, `compile_latex`; with switches: `create_note`, `append_to_note`, `send_message`, `send_email`, `music_control`, `play`, `web_open`, `web_fill`, `web_upload`, `web_click`, `web_show`, `web_close`, `web_group`, `web_resize`, `web_zoom`, `web_scroll`, `web_reopen`, `web_restore` |
 | `exec` | `run_python_script` |
 | local only | `open_file` (never exposed over HTTP) |
 
@@ -91,7 +91,13 @@ server and refresh the tool list in your AI client:
     "draft_save_sites": [],      // sites where Save / Next buttons may save drafts without a dialog
     "max_draft_saves_per_day": 200,
     "auto_certify_eligibility_sites": [],  // sites where eligibility attestations (citizenship/age) are clicked for you
-    "max_certifications_per_day": 50
+    "max_certifications_per_day": 50,
+    "browser": "chromium",       // or "chrome" for your installed Google Chrome (separate profile, no native groups)
+    "window_mode": "single",     // one window with a tab per application; "per_session" = a window per session
+    "tab_groups": true,          // colored native tab groups (bundled Chromium)
+    "draft_backup": true,        // back up answers on this Mac so a restart doesn't lose them
+    "auto_restore": true,        // put backed-up answers back into empty fields when the page opens again
+    "draft_backup_days": 30
   },
   "messages": { "redact_codes": true }  // hide one-time codes and sign-in links in Messages and Mail
 }
@@ -113,11 +119,51 @@ after you grant them, so restart the server afterwards.
 
 ### Web tools (job applications)
 
-LocalBridge opens **its own visible Chromium window** (Playwright), never your everyday browser, with one saved
-login per `session` name (under `$LOCALBRIDGE_HOME/web/sessions`). You sign in and handle CAPTCHAs and 2FA yourself
-in that window; the AI uses `web_open`, `web_read` (fields with refs + page text), `web_fill`, `web_upload`,
-`web_click`, `web_screenshot`, `web_show`, `web_close`, `web_sessions` and `list_applications`.
+LocalBridge opens **its own browser window** (Playwright's bundled Chromium, or your installed Google Chrome with
+`"browser": "chrome"`), never your everyday browser profile. Every application is a **tab in that one window**;
+logins you make there are saved (under `$LOCALBRIDGE_HOME/web/profiles`). You sign in and handle CAPTCHAs and 2FA
+yourself in the window. The AI uses:
 
+| Tool | What it does |
+|---|---|
+| `web_open` | open a URL in a session's tab, a new tab (`new_tab`) or a given `tab_id`, optionally into a group |
+| `web_read`, `web_screenshot` | fields with refs, page text, and `page_state` (CAPTCHA showing / cut off, confirmation) |
+| `web_fill`, `web_upload`, `web_click` | fill, attach from the upload folder, click (approval for final steps) |
+| `web_tabs`, `web_group`, `web_show`, `web_close` | list tabs, file them into groups, bring one to the front, close |
+| `web_resize`, `web_zoom`, `web_scroll` | make a page (e.g. a CAPTCHA) fit: window size or maximize, page zoom 0.3–2, scrolling |
+| `web_check_submission`, `list_applications` | what happened to approved submissions |
+| `web_reopen`, `web_restore` | bring tabs and backed-up answers back after a restart |
+| `web_sessions` | session labels, upload folder, browser, recently blocked requests |
+
+Every web tool takes an optional `tab_id`; without it, a `session`'s most recently used tab is used, so older
+prompts that only pass `session` keep working.
+
+- **Tab groups:** Ready for Review (green), Action Required (yellow), In Progress (blue), Shortlist (purple) and
+  Submitted (gray). In the bundled Chromium they're real colored tab groups, created by a tiny built-in extension
+  that can only manage tabs (permissions `tabs` and `tabGroups`, no access to page content). Google Chrome no longer
+  loads extensions from the command line, so there LocalBridge keeps the groups itself and `web_tabs` shows them.
+  A confirmed submission moves its tab to Submitted; one blocked by a CAPTCHA moves to Action Required.
+- **The page always fits the window.** Earlier versions fixed the page at 1280×900 whatever the window size, which
+  cut off CAPTCHAs on the right and bottom, and resizing or zooming didn't help. Now the page follows the window,
+  and `web_resize` / `web_zoom` / `web_scroll` help when something still doesn't fit.
+- **Submission status.** After an approved final click LocalBridge watches the page and reports
+  `submission_status`: `confirmed` (the site confirms it), `blocked` (`blocked_by`: `captcha`, `page_errors` or
+  `server`), `attempted` (sent, not yet confirmed) or `unknown`. `submitted` is true only when confirmed. After you
+  complete a CAPTCHA, `web_check_submission` checks again without clicking; `list_applications` shows the latest
+  status.
+- **Draft recovery.** Answers on allowlisted pages (what the AI fills and what you type) and attachments from the
+  upload folder are backed up to `$LOCALBRIDGE_HOME/web/drafts` (files 0600). Passwords, payment details and
+  identity numbers (SSN, passport, license, bank, date of birth, one-time codes, CAPTCHA tokens, and values shaped
+  like SSNs or card numbers) are never written. When a page opens again, backed-up answers go back **only into
+  empty fields**; attachments too, unless the page already lists that file. `web_reopen` reopens the tabs (with their
+  groups) that were open when the browser or server stopped. A confirmed submission deletes its page's backup;
+  backups older than `draft_backup_days` are ignored.
+- **Upgrading from one window per session:** the first time the single window opens, logins (cookies) from the
+  old `web/sessions/<name>` profiles are copied into it, once each; the old folders are kept (never deleted), and
+  `"window_mode": "per_session"` brings back the old behavior. Switching to Chrome copies them the same way.
+- **CAPTCHAs are only ever completed by you.** CAPTCHA frames are left out of everything the AI reads, and fields or
+  buttons that belong to a CAPTCHA (e.g. `h-captcha-response`, "I'm not a robot") can't be filled or clicked.
+- Playwright talks to the browser over a private pipe: no remote-debugging port is opened.
 - Only sites in `web.allowed_sites` (subdomains included) can be opened or read. `allow_any_site` lifts that.
 - This Mac and private/local network addresses are blocked for every request, whatever the allowlist.
 - No tool runs AI-written JavaScript; password fields can't be filled; uploads only from `web.upload_folder`.
@@ -214,8 +260,8 @@ Read these before connecting a cloud AI.
   heuristic (labels, ids, form destination, page); an unusual site could hide a final step behind a Save button,
   so only list sites you trust in `draft_save_sites`.
 - **Redaction is heuristic.** One-time-code and sign-in-link hiding catches common formats, not all.
-- **Same-user malware is out of scope.** Anything running as your macOS user can read the token file and the
-  saved browser logins, just as it could read your own browser profile.
+- **Same-user malware is out of scope.** Anything running as your macOS user can read the token file, the
+  saved browser logins and the draft backups, just as it could read your own browser profile.
 - **`sandbox-exec` is deprecated by Apple.** It still works on current macOS and the doctor probes it, but Apple
   could change it.
 - **Not audited.** This is a personal project that hasn't had an independent security review.
@@ -232,8 +278,12 @@ Read these before connecting a cloud AI.
   headers plus preview. Gmail messages may show the "All Mail" mailbox.
 - **Messages** shows phone numbers instead of names without Contacts access; sending by name needs it too.
 - **Web**: careers pages hosted on a company's own domain need that domain in `allowed_sites`. CAPTCHAs, 2FA
-  and logins are always manual. There's no tool to delete a saved login yet: remove its folder under
-  `$LOCALBRIDGE_HOME/web/sessions`.
+  and logins are always manual. In the single window all applications share one login profile, so two accounts on
+  the very same site can't be signed in at once (use `"window_mode": "per_session"` for that). Login import copies
+  cookies, not other site storage: a site that keeps its login elsewhere may ask you to sign in once more.
+  Restoring answers matches fields by name and label; a site that changes its form may need a manual check
+  (`web_read` shows what's filled). There's no tool to delete a saved login yet: remove its folder under
+  `$LOCALBRIDGE_HOME/web/profiles` (or `web/sessions`).
 
 ## Development
 
