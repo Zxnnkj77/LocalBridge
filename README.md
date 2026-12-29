@@ -98,7 +98,9 @@ server and refresh the tool list in your AI client:
     "draft_backup": true,        // back up answers on this Mac so a restart doesn't lose them
     "auto_restore": true,        // put backed-up answers back into empty fields when the page opens again
     "draft_backup_days": 30,
-    "auto_allow_platforms": false  // web_request_site adds employer subdomains of known job platforms without a dialog
+    "auto_allow_platforms": false, // web_request_site adds employer subdomains of known job platforms without a dialog
+    "save_on_all_sites": true,   // plain Save / Save changes (not Next/Continue) save without a dialog on any allowed site
+    "attachment_actions": true   // Remove / Replace / Add a resume or file attachment without a dialog
   },
   "messages": { "redact_codes": true }  // hide one-time codes and sign-in links in Messages and Mail
 }
@@ -129,7 +131,7 @@ yourself in the window. The AI uses:
 |---|---|
 | `web_open` | open a URL in a session's tab, a new tab (`new_tab`) or a given `tab_id`, optionally into a group |
 | `web_read`, `web_screenshot` | fields with refs, page text, and `page_state` (CAPTCHA showing / cut off, confirmation) |
-| `web_fill`, `web_upload`, `web_click` | fill, attach from the upload folder, click (approval for final steps) |
+| `web_fill`, `web_upload`, `web_click` | fill (custom dropdowns too), attach from the upload folder (with upload status), click (approval for final steps) |
 | `web_tabs`, `web_group`, `web_show`, `web_close` | list tabs, file them into groups, bring one to the front, close |
 | `web_resize`, `web_zoom`, `web_scroll` | make a page (e.g. a CAPTCHA) fit: window size or maximize, page zoom 0.3–2, scrolling |
 | `web_check_submission`, `list_applications` | what happened to approved submissions |
@@ -189,7 +191,29 @@ prompts that only pass `session` keep working.
   the form posted to the same site at an address without final-step words, and a page that isn't a review, submit,
   recommendation, certification or payment page. Anything else asks you. Each save is logged to
   `web/drafts.jsonl`, capped per day, and the reply says whether it was saved (from the save request's status and
-  any error message on the page).
+  any error message on the page). With `"save_on_all_sites": true` (the default), plain **Save / Save changes /
+  Save draft** buttons (no Next or Continue) pass the same checks on any allowed site, not only listed ones.
+- **File attachments** (`"attachment_actions": true`, the default): "Remove resume", a "Remove" right next to
+  `resume.pdf`, "Replace file", or "Add" / "Upload" in an upload dialog skip the dialog, because the file stays in your
+  upload folder and can be attached again. A bare Remove/Delete with no file named next to it, and anything that
+  mentions the application, account, profile, a referral or recommendation, submitting or payment, still asks you.
+  Each one is logged to `web/attachments.jsonl` (100 a day).
+- **Custom dropdowns** (Workday prompts, React Select, typeahead boxes) show in `web_read` as `dropdown: "choose"`;
+  `web_fill` takes the option's visible text, opens the list, clicks the option and reads back what it shows. An
+  option that reads like an action (delete, submit…) and `dropdown: "menu"` action menus are only ever clicked with
+  `web_click`, which classifies them like any other click.
+- **Clicks are real pointer clicks.** If a cookie banner, pop-up or sticky bar covers the element, `web_click` tries
+  other scroll positions and waits briefly for loading overlays, then stops and says what covers it (with that
+  pop-up's button refs). It never forces a click through anything on top. Disabled buttons are reported as such.
+- **Upload status.** `web_upload` watches the page for up to 10 s and reports `upload_status`: `selected` (only in
+  the file field; `next` names the Add / Upload button still to click), `uploading`, `converting`, `added` (the page
+  lists the file) or `failed` (with the page's error). It never claims the application is saved (`saved: false`):
+  that's the site's Save button.
+- **Website errors vs LocalBridge errors.** `web_open`, `web_read` and `web_click` add `site_error` (source
+  `website`, the HTTP status, the page's message, failed requests) with recovery advice when the site itself failed,
+  e.g. a job list that errors on page 3. Errors from LocalBridge's own browser control start with "LocalBridge".
+  After a click, `page_changed` says whether anything happened (useful for "Next page"); clicks wait for the
+  requests they start, so lists loaded by script are there for the next `web_read`.
 - **Eligibility certifications** (e.g. "I certify that I am a U.S. citizen or permanent resident and at least 18")
   that some sites require before creating an application skip the dialog only on sites in
   `web.auto_certify_eligibility_sites`, only when the button or its dialog/form mentions eligibility, and never
@@ -271,8 +295,9 @@ Read these before connecting a cloud AI.
 - **Approval dialogs only help if you read them.** They show the full action; Deny is the default.
 - **Web forms can leak data without a submit.** Some application sites autosave drafts as you type, so filled
   values may reach the site even if you deny the final submission. Telling draft saves from final steps is
-  heuristic (labels, ids, form destination, page); an unusual site could hide a final step behind a Save button,
-  so only list sites you trust in `draft_save_sites`.
+  heuristic (labels, ids, form destination, page); an unusual site could hide a final step behind a Save button.
+  Only list sites you trust in `draft_save_sites`, and set `save_on_all_sites` / `attachment_actions` to false if
+  you'd rather approve every plain Save or file removal yourself.
 - **Redaction is heuristic.** One-time-code and sign-in-link hiding catches common formats, not all.
 - **Same-user malware is out of scope.** Anything running as your macOS user can read the token file, the
   saved browser logins and the draft backups, just as it could read your own browser profile.

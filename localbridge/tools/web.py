@@ -49,6 +49,23 @@ _NOT_ELIGIBILITY = re.compile(r"submi|send|recommend|referen|signature|\bsign(?!
                               r"withdraw|delete|final|accura|review", re.I)
 _DRAFT_LABEL = re.compile(r"(save(( as)? draft| progress| changes| for later| and (continue|next|exit|close|return)( later)?|"
                           r" & (continue|next|exit))?|continue|next|previous|back|保存|下一步|上一步)[\s»>›→.]*", re.I)
+# Plain saves (no navigation): allowed on any allowed site when web.save_on_all_sites is on.
+_SAVE_ONLY = re.compile(r"(save( (as )?draft| changes| progress| for later| and (exit|close|return later))?|"
+                        r"保存|保存草稿)[\s.!]*", re.I)
+# Attachment actions (see attachment_allowed): remove / replace / add a resume or other file.
+_FILE_NOUN = r"(resume|résumé|cv|file|attachment|document|cover letter|transcript|portfolio|writing sample|简历|文件|附件)s?"
+_FILENAME = r"[\w\-. ()]{1,80}\.(pdf|docx?|rtf|txt|odt|pages|png|jpe?g)"
+_ATTACH_REMOVE = re.compile(r"(remove|delete|replace|change|clear|discard|detach|删除|移除|替换|更换)"
+                            r"(( (the|this|my|your|current|uploaded|existing|old|attached))*( (" + _FILE_NOUN + "|" +
+                            _FILENAME + r")))?[\s.!]*", re.I)
+_ATTACH_ADD = re.compile(r"(add|attach|upload|添加|上传)(( (a|an|the|this|another|new|my|selected))*( " + _FILE_NOUN +
+                         r"))?[\s.!]*", re.I)
+_HAS_FILE = re.compile(r"\b" + _FILE_NOUN + r"\b|" + _FILENAME, re.I)
+_ATTACH_NOT = re.compile(r"submi|withdraw|recommend|referen|referr|payment|\bpay\b|signature|account|"
+                         r"applica|profile|job alert|提交|推荐", re.I)
+_ATTACH_NOT_LABEL = re.compile(r"submi|withdraw|recommend|referen|referr|payment|signature|account|applica|"
+                               r"profile|job|position|提交|推荐", re.I)
+MAX_ATTACHMENT_ACTIONS_PER_DAY = 100
 _LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".home", ".corp")
 
 READ_WEB = READ_ONLY.model_copy(update={"openWorldHint": True})
@@ -265,13 +282,15 @@ def draft_save_allowed(info: dict) -> tuple[bool, str]:
     """A submit may skip approval only if every signal says 'save a draft on an authorized site'."""
     page_url = info.get("page_url") or ""
     page = urlsplit(page_url)
-    if not draft_site(page_url):
-        return False, f"{host_of(page_url) or 'this site'} isn't in web.draft_save_sites"
+    label = (info.get("text") or "").strip()
+    if not draft_site(page_url) and not (config.web_save_on_all_sites and _SAVE_ONLY.fullmatch(label)):
+        return False, (f"{host_of(page_url) or 'this site'} isn't in web.draft_save_sites (only plain Save / "
+                       "Save changes buttons save without a dialog on other sites)")
     if not (site_allowed(page_url) or ALLOW_LOCAL):
         return False, "the page isn't on an allowed site"
     if page.scheme != "https" and not ALLOW_LOCAL:
         return False, "the page isn't https"
-    if not _DRAFT_LABEL.fullmatch((info.get("text") or "").strip()):
+    if not _DRAFT_LABEL.fullmatch(label):
         return False, "the button isn't labelled Save / Save and continue / Next / Back"
     action = urlsplit(info.get("action") or page_url)
     if action.scheme != page.scheme or (action.hostname or "").lower() != (page.hostname or "").lower():
@@ -280,7 +299,47 @@ def draft_save_allowed(info: dict) -> tuple[bool, str]:
         return False, "the form's destination looks like a final step"
     if _FINAL_PAGE.search(f"{page.path} {info.get('doc_title', '')} {info.get('heading', '')}"):
         return False, "this page looks like a review, submit, recommendation, certification or payment page"
-    return True, "save on an authorized draft site: same-site form, save-style label, no final-step signals"
+    where = "an authorized draft site" if draft_site(page_url) else "an allowed site (web.save_on_all_sites)"
+    return True, f"save on {where}: same-site form, save-style label, no final-step signals"
+
+
+def attachment_allowed(info: dict) -> tuple[bool, str]:
+    """Removing, replacing or adding a resume or other file attachment (e.g. "Remove resume", the "Remove" next to
+    resume.pdf, "Add" in an upload dialog) may skip approval: the file stays in the upload folder and can be
+    attached again. Anything about the application, account, profile, recommendations, submitting or payment
+    keeps approval, and so does a bare Remove/Delete with no file named next to it."""
+    if not config.web_attachment_actions:
+        return False, "web.attachment_actions is off"
+    page_url = info.get("page_url") or ""
+    page = urlsplit(page_url)
+    if not (site_allowed(page_url) or ALLOW_LOCAL) or (page.scheme != "https" and not ALLOW_LOCAL):
+        return False, "the page isn't an allowed https site"
+    pieces = [_norm(str(info.get(k) or "")) for k in ("text", "aria", "tip")]
+    pieces = [p for p in pieces if p]
+    if not pieces or any(_ATTACH_NOT_LABEL.search(p) for p in pieces):
+        return False, "the button doesn't look like a file action"
+    removes = [p for p in pieces if _ATTACH_REMOVE.fullmatch(p)]
+    adds = [p for p in pieces if _ATTACH_ADD.fullmatch(p)]
+    if not removes and not adds:
+        return False, "the button isn't labelled like a file action (remove / replace / add a file)"
+    named = any(_HAS_FILE.search(p) for p in removes + adds)
+    near = " ".join(str(info.get(k) or "") for k in ("near", "dialog_text"))
+    if not named:
+        if _ATTACH_NOT.search(near):
+            return False, "what's around the button mentions the application, account, profile or recommendations"
+        if not (_HAS_FILE.search(near) or (adds and not removes and info.get("files_near"))):
+            return False, "no file is named next to the button"
+    tag, href = info.get("tag"), (info.get("href") or "").strip().lower()
+    if tag == "a" and href and not href.startswith(("#", "javascript:")):
+        return False, "it's a link to another page"
+    if href.startswith("javascript:") and _FINAL_ID.search(href.replace("remove", "").replace("delete", "")):
+        return False, "its script looks like a final step"
+    action = urlsplit(info.get("action") or page_url)
+    if info.get("in_form") and (action.hostname or "").lower() != (page.hostname or "").lower():
+        return False, "the form is sent to another site"
+    if re.search(r"payment|signature", f"{page.path} {info.get('doc_title', '')} {info.get('heading', '')}", re.I):
+        return False, "this page looks like a payment or signature page"
+    return True, "a file attachment action (the file stays in the upload folder and can be attached again)"
 
 
 def eligibility_allowed(info: dict) -> tuple[bool, str]:
@@ -307,9 +366,13 @@ def eligibility_allowed(info: dict) -> tuple[bool, str]:
 
 
 def classify_click(info: dict) -> tuple[str, str]:
-    """Return ("plain" | "draft" | "eligibility" | "final", reason). Uncertain means "final" (the user approves)."""
+    """Return ("plain" | "draft" | "attachment" | "eligibility" | "final", reason). Uncertain means "final" (the
+    user approves)."""
     kind, reason = _classify(info)
     if kind == "final":
+        ok, why = attachment_allowed(info)
+        if ok:
+            return "attachment", why
         ok, why = eligibility_allowed(info)
         if ok:
             return "eligibility", why
@@ -547,7 +610,21 @@ class _Worker:
                 try:
                     fut.set_result(fn(*args))
                 except BaseException as exc:  # noqa: BLE001 - handed back to the caller
-                    fut.set_exception(exc)
+                    fut.set_exception(_explain(exc))
+
+
+def _explain(exc: BaseException) -> BaseException:
+    """Playwright's own errors, reworded: say they come from LocalBridge's browser control, not the website."""
+    if not type(exc).__module__.startswith("playwright"):
+        return exc
+    msg = str(exc).split("\n")[0].strip()[:300]
+    if "has been closed" in msg:
+        return RuntimeError("LocalBridge: that browser tab or window was closed. web_tabs lists the open tabs; "
+                            "web_reopen brings closed ones back.")
+    if type(exc).__name__ == "TimeoutError":
+        return RuntimeError(f"LocalBridge: the browser step timed out ({msg}). Usually the page is slow or busy, not "
+                            "broken: call web_read to see where it is, then try again.")
+    return RuntimeError(f"LocalBridge browser-control error (not the website's): {msg}. Call web_read and try again.")
 
 
 def _pump() -> None:
@@ -913,7 +990,10 @@ def _apply_group(tab: "_Tab", group: str | None) -> bool:
 _SNAPSHOT_JS = """
 ([start, max]) => {
   const sel = 'input:not([type=hidden]), select, textarea, button, a[href], [role=button], [role=checkbox], ' +
-              '[role=radio], [role=combobox], [contenteditable=""], [contenteditable=true]';
+              '[role=radio], [role=combobox], [role=listbox], [role=option], [role=menuitem], [role=menuitemradio], ' +
+              '[role=menuitemcheckbox], [role=treeitem], [role=tab], [role=switch], [role=link], ' +
+              '[aria-haspopup]:not([aria-haspopup=false]), [contenteditable=""], [contenteditable=true]';
+  const pick = ['option', 'menuitem', 'menuitemradio', 'menuitemcheckbox', 'treeitem', 'tab'];
   const out = [], els = []; let n = start;
   const labelOf = el => {
     let t = el.labels && el.labels.length ? [...el.labels].map(l => l.innerText).join(' ') : '';
@@ -935,8 +1015,22 @@ _SNAPSHOT_JS = """
     const tag = el.tagName.toLowerCase();
     const item = {ref: String(n), tag, label: labelOf(el).slice(0, 200)};
     if (type) item.type = type;
-    if (['button', 'a'].includes(tag) || el.getAttribute('role') === 'button' || ['submit', 'button'].includes(type))
-      item.text = (el.innerText || el.value || '').trim().slice(0, 120);
+    const role = el.getAttribute('role') || '', pop = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+    if (role) item.role = role;
+    if (['button', 'a'].includes(tag) || ['button', 'link', ...pick].includes(role) || ['submit', 'button'].includes(type))
+      item.text = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+    if (pick.includes(role)) {
+      const on = el.getAttribute('aria-selected') || el.getAttribute('aria-checked');
+      if (on) item.selected = on === 'true';
+    }
+    // Custom dropdowns (Workday, React Select…): web_fill takes the option's text; "menu" ones hold actions instead.
+    if (tag !== 'select' && (role === 'combobox' || ['listbox', 'true', 'tree', 'grid', 'dialog'].includes(pop)))
+      item.dropdown = 'choose';
+    else if (pop === 'menu') item.dropdown = 'menu';
+    if (item.dropdown) {
+      item.expanded = el.getAttribute('aria-expanded') === 'true';
+      if (tag !== 'input') item.value = (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
+    }
     if (tag === 'select') item.options = [...el.options].slice(0, 60).map(o => o.text.trim().slice(0, 100));
     if (['checkbox', 'radio'].includes(type)) item.checked = el.checked;
     else if (['input', 'textarea', 'select'].includes(tag) && !['password', 'file', 'submit', 'button'].includes(type))
@@ -958,7 +1052,14 @@ _INFO_JS = """el => {
   const form = el.form || (el.tagName === 'A' ? document.forms[0] : null);
   const heading = document.querySelector('h1, h2');
   const box = el.closest('[role=dialog], [role=alertdialog], dialog, .modal, form, fieldset, section');
+  const dialog = el.closest('[role=dialog], [role=alertdialog], dialog, [aria-modal=true], .modal');
   const button = ['BUTTON', 'INPUT'].includes(el.tagName);
+  let near = '';  // the smallest surroundings with some text: e.g. "Resume  resume.pdf  Remove"
+  for (let a = el.parentElement, n = 0; a && a !== document.body && n < 5; a = a.parentElement, n++) {
+    const t = (a.innerText || '').replace(/\\s+/g, ' ').trim();
+    if (t.length > 300) break;
+    near = t;
+  }
   return {tag: el.tagName.toLowerCase(), type: (el.getAttribute('type') || '').toLowerCase(),
     role: el.getAttribute('role') || '', text: (el.innerText || (button ? el.value : '') || '').trim().slice(0, 120),
     aria: el.getAttribute('aria-label') || '', tip: el.getAttribute('title') || '', id: el.id || '',
@@ -969,7 +1070,11 @@ _INFO_JS = """el => {
     action: (button && el.form ? el.formAction : '') || (form ? form.action : ''),
     page_url: location.href, doc_title: document.title.slice(0, 200),
     heading: heading ? heading.innerText.trim().slice(0, 200) : '',
-    context: box ? (box.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 600) : ''};
+    context: box ? (box.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 600) : '',
+    haspopup: (el.getAttribute('aria-haspopup') || '').toLowerCase(), expanded: el.getAttribute('aria-expanded') || '',
+    in_dialog: !!dialog, near,
+    dialog_text: dialog ? (dialog.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 600) : '',
+    files_near: !!((dialog || box) && (dialog || box).querySelector('input[type=file]'))};
 }"""
 
 # Fallback targets for a checkbox/radio whose input is covered by a styled <span> (custom radio widgets). Returns
@@ -1108,6 +1213,127 @@ _ZOOM_JS = """z => {
   const d = document.documentElement;
   return {viewport: [innerWidth, innerHeight], page_size: [d.scrollWidth, d.scrollHeight]};
 }"""
+# Can a person click this element where it is? Optionally scrolls it (block: center/start/end) first, then looks at
+# what's on top at a few points inside it. If something else is (a cookie banner, a pop-up, a sticky header), it
+# describes that and lists the refs of its buttons, so the AI can deal with it. Fixed script.
+_HIT_JS = """(el, block) => {
+  if (block) el.scrollIntoView({block, inline: 'nearest'});
+  const r = el.getBoundingClientRect(), st = getComputedStyle(el);
+  const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true';
+  if (!(r.width > 0 && r.height > 0) || st.visibility === 'hidden' || st.display === 'none')
+    return {visible: false, disabled};
+  const deep = (x, y) => { let t = document.elementFromPoint(x, y);
+    while (t && t.shadowRoot) { const d = t.shadowRoot.elementFromPoint(x, y); if (!d || d === t) break; t = d; }
+    return t; };
+  let cover = null, ok = false, inView = false;
+  for (const [fx, fy] of [[.5, .5], [.25, .5], [.75, .5], [.5, .3], [.5, .7]]) {
+    const x = r.left + r.width * fx, y = r.top + r.height * fy;
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
+    inView = true;
+    const top = deep(x, y);
+    if (!top) continue;
+    if (top === el || el.contains(top) || (top.tagName === 'LABEL' && top.control === el)) { ok = true; break; }
+    cover = cover || top;
+  }
+  const out = {visible: true, disabled, in_view: inView, covered: !ok && !!cover};
+  if (!out.covered) return out;
+  const modal = '[role=dialog], [role=alertdialog], dialog, [aria-modal=true]';
+  let box = cover.closest(modal);
+  if (!box) for (let a = cover; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
+    const p = getComputedStyle(a).position; if (p === 'fixed' || p === 'sticky') { box = a; break; } }
+  box = box || cover;
+  const pos = getComputedStyle(box).position, br = box.getBoundingClientRect();
+  out.cover = {tag: box.tagName.toLowerCase(), id: (box.id || '').slice(0, 60),
+    cls: String(box.className || '').slice(0, 80), text: (box.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 160),
+    kind: box.matches(modal) ? 'dialog' : (pos === 'fixed' || pos === 'sticky') ? 'fixed' : 'element',
+    full_screen: br.width >= innerWidth * 0.9 && br.height >= innerHeight * 0.9,
+    refs: [...box.querySelectorAll('[data-lb-ref]')].slice(0, 8).map(e => ({ref: e.getAttribute('data-lb-ref'),
+      text: (e.innerText || e.value || e.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 40)}))};
+  return out;
+}"""
+
+# The visible options of an open custom dropdown: those in the list it controls (aria-controls / aria-owns), else any
+# visible option on the page (lists are often rendered at the end of <body>). Innermost options only. Fixed script.
+_OPTIONS_JS = """el => {
+  const sel = '[role=option], [role=menuitemradio], [role=menuitemcheckbox], [role=menuitem], [role=treeitem], ' +
+              '[data-automation-id=promptOption]';
+  const visible = e => { const r = e.getBoundingClientRect(), st = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none'; };
+  const ids = ((el.getAttribute('aria-controls') || '') + ' ' + (el.getAttribute('aria-owns') || '')).split(/\\s+/);
+  let opts = [];
+  for (const id of ids.filter(Boolean)) {
+    const root = document.getElementById(id);
+    if (root) opts.push(...(root.matches(sel) ? [root] : []), ...root.querySelectorAll(sel));
+  }
+  if (!opts.filter(visible).length) opts = [...document.querySelectorAll(sel)];
+  opts = [...new Set(opts)].filter(o => visible(o) && !o.querySelector(sel)).slice(0, 300);
+  const link = o => { const a = o.closest('a[href]'); return !!a && !/^(#|javascript:)/i.test(a.getAttribute('href') || ''); };
+  return {els: opts,
+    texts: opts.map(o => (o.innerText || o.getAttribute('aria-label') || o.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 150)),
+    disabled: opts.map(o => o.getAttribute('aria-disabled') === 'true' || (o.closest('[aria-disabled=true]') !== null)),
+    links: opts.map(link)};
+}"""
+
+# What a custom dropdown shows as its answer now: its own text/value and the text right around it (React Select
+# shows the choice in a sibling). Fixed script.
+_CHOICE_JS = """el => {
+  const own = el.tagName === 'INPUT' ? el.value : (el.innerText || el.getAttribute('aria-label') || '');
+  let near = '';
+  for (let a = el.parentElement, n = 0; a && a !== document.body && n < 3; a = a.parentElement, n++) {
+    const t = (a.innerText || '').replace(/\\s+/g, ' ').trim(); if (t.length > 300) break; near = t; }
+  return {own: String(own || '').replace(/\\s+/g, ' ').trim().slice(0, 200), near: near.slice(0, 300),
+          expanded: el.getAttribute('aria-expanded') || ''};
+}"""
+
+# After a file is chosen: is it only in the field, uploading, being converted, added to the page, or rejected? And
+# which button (Add / Attach / Upload / Save / Done…) still has to be clicked? Fixed script.
+_UPLOAD_STATE_JS = """(el, name) => {
+  const visible = e => { const r = e.getBoundingClientRect(), st = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none'; };
+  const btnSel = 'button, input[type=submit], input[type=button], [role=button]';
+  const act = /^(add|attach|upload|save|done|ok|confirm|insert|use (this )?file|(add|attach|upload) (the |this |selected )?(file|document|attachment|resume|cv)s?|添加|上传|确定|保存)$/i;
+  const label = b => (b.innerText || b.value || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+  const isAct = b => b !== el && visible(b) && !b.disabled && act.test(label(b));
+  const dialog = el.closest('[role=dialog], [role=alertdialog], dialog, [aria-modal=true], .modal');
+  let box = dialog;
+  if (!box) for (let a = el.parentElement, n = 0; a && a !== document.body && n < 6; a = a.parentElement, n++)
+    if ([...a.querySelectorAll(btnSel)].some(isAct)) { box = a; break; }
+  box = box || el.parentElement || document.body;
+  const lower = name.toLowerCase();
+  const count = t => (t || '').toLowerCase().split(lower).length - 1;
+  const body = document.body ? document.body.innerText : '', boxText = box.innerText || '';
+  const progress = [...box.querySelectorAll('[role=progressbar], progress, [aria-busy=true], .progress, .progress-bar, ' +
+                   '.spinner, .loading, .uploading')].some(visible) || /\\buploading\\b|上传中|\\b\\d{1,2}(\\.\\d)?\\s?%/i.test(boxText);
+  const converting = /\\b(converting|processing|scanning|generating (a )?preview|virus scan)\\b|转换中|处理中/i.test(boxText);
+  const err = /\\b(error|failed|too large|exceeds|not (a )?(supported|allowed|valid)|invalid file|could not (be )?upload|unsupported)\\b|失败|错误/i;
+  const errors = [...box.querySelectorAll('[role=alert], .error, .errors, .invalid-feedback, .text-danger, .alert-danger, .field-error')]
+    .filter(visible).map(e => (e.innerText || '').trim()).filter(t => t && err.test(t)).slice(0, 3).map(t => t.slice(0, 150));
+  return {files: [...(el.files || [])].map(f => f.name), in_dialog: !!dialog,
+    shown: count(body) > 0, shown_outside: count(body) > count(boxText), progress, converting, errors,
+    buttons: [...box.querySelectorAll(btnSel)].filter(isAct).slice(0, 4).map(b => ({ref: b.getAttribute('data-lb-ref'),
+      text: label(b).slice(0, 40)}))};
+}"""
+
+# A website's own error message ("Something went wrong", "Service unavailable"…), if one is showing. Fixed script.
+_SITE_ERROR_JS = """() => {
+  const re = /something went wrong|an (unexpected )?error (has )?occurred|unexpected error|try again later|service (is )?unavailable|bad gateway|gateway time-?out|internal server error|temporarily unavailable|page (was )?not found|(couldn'?t|could not|failed to|unable to) load|出错了|稍后再试|加载失败|服务不可用/i;
+  const visible = e => { const r = e.getBoundingClientRect(), st = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none'; };
+  const hits = [];
+  for (const e of document.querySelectorAll('[role=alert], [role=alertdialog], [aria-live=assertive], h1, h2, h3, ' +
+                                            '.error, .error-message, [class*=error i]')) {
+    if (!visible(e)) continue;
+    const t = (e.innerText || '').replace(/\\s+/g, ' ').trim();
+    if (t && t.length < 300 && re.test(t) && !hits.includes(t)) hits.push(t.slice(0, 200));
+    if (hits.length >= 2) break;
+  }
+  const body = document.body ? document.body.innerText : '';
+  if (!hits.length && body.length < 1500 && re.test(body)) hits.push(body.replace(/\\s+/g, ' ').trim().slice(0, 200));
+  return hits;
+}"""
+
+_TEXT_SIG_JS = "() => document.body ? document.body.innerText.length + '|' + document.body.innerText.slice(0, 4000) : ''"
+
 _SCROLL_EDGE_JS = "edge => window.scrollTo(0, edge === 'top' ? 0 : document.documentElement.scrollHeight)"
 _SCROLL_POS_JS = """() => { const d = document.scrollingElement || document.documentElement;
   return {x: Math.round(scrollX), y: Math.round(scrollY), max_x: Math.max(0, d.scrollWidth - innerWidth),
@@ -1414,7 +1640,13 @@ def _do_open(session, tab_id, url, new_tab, group):
         tab = _new_tab(_browser_for(session), session, None)
     tab.used = time.monotonic()
     page = tab.page
-    page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+    response, slow = None, False
+    try:
+        response = page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ != "TimeoutError":
+            raise
+        slow = True
     _quiet(page)
     _reset_refs(tab)
     if tab.zoom != 1.0:
@@ -1428,6 +1660,14 @@ def _do_open(session, tab_id, url, new_tab, group):
     else:
         _remember(tab)
     out["group"] = group_title(tab.group)
+    messages = _site_errors(page)
+    if (response is not None and response.status >= 400) or messages:
+        out["site_error"] = {"source": "website", "status": response.status if response is not None else None,
+                             "messages": messages}
+        out["recovery"] = SITE_ERROR_HELP
+    if slow:
+        out["warning"] = ("The website took more than 45 s to load (a slow site or network, not a LocalBridge error). "
+                          "What loaded so far is in the tab: call web_read, or web_open again.")
     restored = _auto_restore(tab)
     if restored:
         out["restored"] = restored
@@ -1474,6 +1714,14 @@ def _do_read(session, tab_id, include_text, max_chars):
     hint = _captcha_hint(state)
     if hint:
         out["captcha_hint"] = hint
+    messages = _site_errors(page)
+    if messages:
+        out["site_error"] = {"source": "website", "messages": messages}
+        out["recovery"] = SITE_ERROR_HELP
+    if any(e.get("dropdown") for e in elements):
+        out["dropdown_hint"] = ("dropdown 'choose': web_fill it with the option's visible text (LocalBridge opens it "
+                                "and picks the option). dropdown 'menu': a menu of actions; web_click it, web_read, "
+                                "then web_click an item.")
     if include_text:
         out.update(text=text[:max_chars], truncated=len(text) > max_chars)
     try:
@@ -1580,6 +1828,178 @@ def _check(loc, info, value) -> dict:
     return {"verified": _norm(actual) == _norm(value), "chars": len(actual.strip())}
 
 
+def _blocked_message(ref: str, hit: dict | None, last_error: str) -> str:
+    cover = (hit or {}).get("cover")
+    if not cover:
+        why = last_error or "the page kept it from being clicked"
+        return (f"LocalBridge didn't click element {ref}: {why}. Look with web_screenshot, bring it into view with "
+                "web_scroll(ref=...), then call web_read and try again.")
+    what = cover["tag"] + (f"#{cover['id']}" if cover["id"] else "") + (f".{cover['cls'].split()[0]}" if cover["cls"].split() else "")
+    kind = {"dialog": "a dialog / pop-up", "fixed": "a fixed banner or bar (cookie notice, chat widget, sticky header)",
+            "element": "another element"}[cover["kind"]]
+    text = f' showing "{cover["text"][:100]}"' if cover["text"] else ""
+    refs = ", ".join(f"{r['ref']} ({r['text']})" for r in cover["refs"] if r.get("ref") and r.get("text"))
+    msg = f"LocalBridge didn't click element {ref}: it's covered by {kind} <{what}>{text}. "
+    msg += (f"Deal with that first (its buttons: refs {refs}), " if refs else
+            "Call web_read to see that pop-up's buttons, or ask the user to close it in the window, ")
+    return msg + ("then call web_read and try again. LocalBridge doesn't force clicks through anything covering the "
+                  "page. (This is the page's layout, not a LocalBridge error.)")
+
+
+def _click_element(page, loc, ref: str) -> dict:
+    """A real pointer click, the way a person would make it. Before clicking it checks the element is enabled and
+    visible and that nothing covers it; if something does it tries other scroll positions (sticky headers and footers
+    often cover an element scrolled to an edge) and waits up to 3 s for a full-page loading overlay to go away. It
+    never forces the click or sends it past whatever is on top: if the element stays covered it says what covers it."""
+    hit, last_error = None, ""
+    deadline = time.monotonic() + 3.0
+    for block in (None, "center", "start", "end"):
+        try:
+            hit = loc.evaluate(_HIT_JS, block)
+        except Exception:  # noqa: BLE001 - detached: Playwright's own click reports it below
+            hit = None
+        if hit and hit.get("disabled"):
+            raise RuntimeError(f"Element {ref} is disabled on the page; sites usually enable it once the required "
+                               "fields are filled in. Check with web_read.")
+        if hit and not hit.get("visible"):
+            raise RuntimeError(f"Element {ref} isn't visible on the page any more. Call web_read again.")
+        while (hit and hit.get("covered") and hit["cover"]["full_screen"] and not hit["cover"]["refs"]
+               and time.monotonic() < deadline):  # a loading overlay: give it a moment
+            page.wait_for_timeout(300)
+            try:
+                hit = loc.evaluate(_HIT_JS, None)
+            except Exception:  # noqa: BLE001
+                hit = None
+        if hit and hit.get("covered"):
+            continue
+        try:
+            loc.click(timeout=4_000)
+            return {"scrolled": block or "no"}
+        except Exception as exc:  # noqa: BLE001 - e.g. "intercepts pointer events" while it animates
+            last_error = str(exc).split("\n")[0][:200]
+    raise RuntimeError(_blocked_message(ref, hit, last_error))
+
+
+def _is_dropdown(info: dict) -> bool:
+    return info["tag"] != "select" and (info["role"] == "combobox" or info.get("haspopup") in
+                                        ("listbox", "true", "tree", "grid", "dialog", "menu"))
+
+
+def _match_option(texts: list[str], value: str) -> int | None:
+    """Exact text first (ignoring case and spacing), then a unique prefix, then a unique substring."""
+    want = _norm(value).casefold()
+    norm = [_norm(t).casefold() for t in texts]
+    for test in (lambda t: t == want, lambda t: t.startswith(want), lambda t: want in t):
+        hits = [i for i, t in enumerate(norm) if t and test(t)]
+        if len(hits) == 1 or (hits and all(norm[h] == norm[hits[0]] for h in hits)):
+            return hits[0]
+        if len(hits) > 1:
+            raise ValueError(f"'{value[:60]}' matches several options: " + "; ".join(texts[h] for h in hits[:15]) +
+                             ". Use the full option text.")
+    return None
+
+
+def _choose(tab: "_Tab", loc, info: dict, value: str, ref: str) -> dict:
+    """Pick an option in a custom dropdown (button + listbox, Workday prompts, React Select, typeahead inputs):
+    open it like a person would, find the option by its visible text, click it, then read back what the dropdown
+    shows. Options that look like actions (delete, submit…) or lead to another page are left to web_click."""
+    page = tab.page
+    if info.get("haspopup") == "menu" and info["role"] != "combobox":
+        raise ValueError(f"Element {ref} opens a menu of actions, not a list of answers: open it with web_click, "
+                         "call web_read, then web_click the item you want (it's checked like any other click).")
+    typed = info["tag"] in ("input", "textarea")
+    if typed:
+        loc.fill(value, timeout=5_000)
+    elif info.get("expanded") != "true":
+        _click_element(page, loc, ref)
+    found = texts = None
+    for _ in range(12):  # up to ~3 s for the list (often fetched from the server) to appear
+        page.wait_for_timeout(250)
+        found = loc.evaluate_handle(_OPTIONS_JS)
+        texts = found.get_property("texts").json_value()
+        if texts:
+            break
+        found.dispose()
+        found = None
+    if found is None:
+        if typed:
+            return {**_check(loc, info, value), "method": "typed", "note": "no list of suggestions appeared"}
+        raise ValueError(f"Element {ref} didn't open a list of options. Look with web_screenshot; it may need "
+                         "web_click, then web_read to list the options.")
+    els = [h.as_element() for h in found.get_property("els").get_properties().values()]
+    disabled = found.get_property("disabled").json_value()
+    links = found.get_property("links").json_value()
+    found.dispose()
+    try:
+        idx = _match_option(texts, value)
+        if idx is None:
+            if typed:
+                return {**_check(loc, info, value), "method": "typed", "options": texts[:30],
+                        "note": "none of the suggestions matched; the text was typed"}
+            raise ValueError(f"No option of element {ref} matches '{value[:60]}'. Options: " + "; ".join(texts[:40]))
+        choice = texts[idx]
+        if _FINAL_ACTION.search(choice) or _CAPTCHA_FIELD.search(choice):
+            raise PermissionError(f"Option '{choice[:60]}' looks like an action, not an answer: use web_click so it's "
+                                  "checked like any other click.")
+        if links[idx]:
+            raise ValueError(f"Option '{choice[:60]}' is a link to another page: use web_click.")
+        if disabled[idx]:
+            raise ValueError(f"Option '{choice[:60]}' is disabled on the page.")
+        before = page.url
+        _click_element(page, els[idx], f"{ref} (option '{choice[:40]}')")
+        page.wait_for_timeout(300)
+        if page.url != before:
+            raise RuntimeError("Choosing the option changed the page; check with web_read")
+    except BaseException:
+        if not typed:  # close the list again; best effort
+            try:
+                if loc.evaluate("el => el.getAttribute('aria-expanded')") == "true":
+                    loc.click(timeout=1_500)
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+    finally:
+        for h in els:
+            h.dispose()
+    try:
+        shown = loc.evaluate(_CHOICE_JS)
+    except Exception:  # noqa: BLE001 - some dropdowns re-render after a choice
+        shown = {"own": "", "near": ""}
+    want = _norm(choice).casefold()
+    ok = want in _norm(shown["own"]).casefold() or want in _norm(shown["near"]).casefold()
+    return {"verified": ok, "selected": choice, "shows": shown["own"][:120] or shown["near"][:120], "method": "dropdown"}
+
+
+def _await_requests(page, pending: set, limit: float = 6.0, calm: float = 0.5) -> None:
+    """Wait (up to limit seconds) until the page's own requests started by a click have finished and nothing new has
+    started for calm seconds. Playwright's "networkidle" can't do this: it fires once per page load, not per click."""
+    end, quiet_since = time.monotonic() + limit, None
+    while time.monotonic() < end:
+        if pending:
+            quiet_since = None
+        else:
+            quiet_since = quiet_since or time.monotonic()
+            if time.monotonic() - quiet_since >= calm:
+                return
+        try:
+            page.wait_for_timeout(100)
+        except Exception:  # noqa: BLE001 - the tab went away
+            return
+
+
+def _site_errors(page) -> list[str]:
+    try:
+        return page.evaluate(_SITE_ERROR_JS)
+    except Exception:  # noqa: BLE001 - mid-navigation
+        return []
+
+
+SITE_ERROR_HELP = ("This error comes from the website, not from LocalBridge. Wait a few seconds, then reload the page "
+                   "with web_open (same URL and tab_id) or go back a page; for long job lists, narrowing the search with "
+                   "the site's own filters usually helps. Never repeat a final step: check it with "
+                   "web_check_submission first.")
+
+
 def _do_fill(session, tab_id, fields):
     tab = _tab(session, tab_id)
     _allowed_page(tab)
@@ -1593,6 +2013,7 @@ def _do_fill(session, tab_id, fields):
         if info["type"] == "file":
             raise ValueError(f"Element {ref} is a file field: use web_upload")
         _no_captcha(info)
+        chosen = None
         if info["tag"] == "select":
             try:
                 loc.select_option(label=value, timeout=5_000)
@@ -1600,21 +2021,27 @@ def _do_fill(session, tab_id, fields):
                 loc.select_option(value=value, timeout=5_000)
         elif _is_toggle(info):
             how = _toggle(tab.page, loc, info, _truthy(value))
+        elif _is_dropdown(info):
+            chosen = _choose(tab, loc, info, value, str(ref))
         elif info["editable"]:
             _type_rich(loc, tab.page.keyboard, value)
         elif info["tag"] in ("input", "textarea"):
             loc.fill(value, timeout=5_000)
+        elif info["role"] in ("option", "menuitem", "menuitemradio", "menuitemcheckbox", "treeitem"):
+            raise ValueError(f"Element {ref} is one option of an open list: click it with web_click, or fill the "
+                             "dropdown itself (dropdown: 'choose' in web_read) with the option's text")
         else:
-            raise ValueError(f"Element {ref} ({info['tag']}) isn't a form field")
+            raise ValueError(f"Element {ref} ({info['tag']}) isn't a form field: buttons and links are clicked with "
+                             "web_click; dropdowns (dropdown: 'choose' in web_read) take the option's text here")
         done.append(str(ref))
-        checks[str(ref)] = _check(loc, info, value)
+        checks[str(ref)] = chosen or _check(loc, info, value)
         if _is_toggle(info):
             checks[str(ref)]["method"] = how
     out = {"filled": done, "checks": checks, "tab_id": tab.id}
     bad = [r for r, c in checks.items() if not c["verified"]]
     if bad:
-        out["warning"] = (f"Fields {', '.join(bad)} don't show the text that was entered. Call web_read or "
-                          "web_screenshot to see what the page has before saving.")
+        out["warning"] = (f"Fields {', '.join(bad)} don't show the text or option that was entered. Call web_read "
+                          "or web_screenshot to see what the page has before saving.")
     try:
         out["backed_up_fields"] = _capture(tab)
     except Exception:  # noqa: BLE001
@@ -1628,12 +2055,84 @@ def _do_upload(session, tab_id, ref, path):
     loc = _locate(tab, ref)
     if loc.evaluate(_INFO_JS)["type"] != "file":
         raise ValueError(f"Element {ref} isn't a file upload field")
-    loc.set_input_files(str(path), timeout=10_000)
+    page = tab.page
+    requests: list[int] = []
+
+    def on_response(response):  # file uploads only: multipart forms or a PUT (e.g. to cloud storage)
+        req = response.request
+        kind = (req.headers.get("content-type") or "").lower()
+        if req.method == "PUT" or (req.method in ("POST", "PATCH") and kind.startswith("multipart/")):
+            requests.append(response.status)
+
+    page.on("response", on_response)
+    try:
+        loc.set_input_files(str(path), timeout=10_000)
+        state, status, started = {}, "selected", time.monotonic()
+        while True:  # watch the page for up to UPLOAD_WAIT seconds
+            page.wait_for_timeout(500)
+            try:
+                state = loc.evaluate(_UPLOAD_STATE_JS, path.name)
+            except Exception:  # noqa: BLE001 - the field was replaced (many sites swap it for a file list)
+                state = {**state, "files": state.get("files", []), "replaced": True}
+                try:
+                    state["shown"] = page.evaluate("n => document.body.innerText.toLowerCase().includes(n)",
+                                                   path.name.lower())
+                except Exception:  # noqa: BLE001
+                    pass
+                state["shown_outside"] = state.get("shown", False)
+            status = _upload_status(state, requests)
+            waited = time.monotonic() - started
+            if status in ("failed", "added") or waited >= UPLOAD_WAIT or (status == "selected" and waited >= 2.5):
+                break
+    finally:
+        page.remove_listener("response", on_response)
     try:
         _remember_upload(tab, tab.refs[str(ref)][0], loc, path)
     except Exception:  # noqa: BLE001
         pass
-    return {"uploaded": path.name}
+    out = {"file": path.name, "upload_status": status, "uploaded": status == "added", "tab_id": tab.id,
+           "evidence": {"in_field": path.name in state.get("files", []), "name_on_page": bool(state.get("shown")),
+                        "upload_requests": requests[:10], "page_errors": state.get("errors", [])},
+           "saved": False}
+    buttons = [b for b in state.get("buttons", []) if b.get("text")]
+    if status == "selected" and buttons:
+        b = buttons[0]
+        where = f"ref {b['ref']}" if b.get("ref") else "call web_read for its ref"
+        out["next"] = (f"The file is chosen but not added yet: click '{b['text']}' ({where}) with web_click, then check "
+                       "with web_read that it's listed.")
+    elif status == "selected":
+        out["next"] = ("The file is in the field, but the page doesn't show it as added yet. Look with web_read / "
+                       "web_screenshot: some sites add it only after an Add / Upload / Save click.")
+    elif status == "added" and buttons and not state.get("in_dialog"):
+        b = buttons[0]
+        out["next"] = (f"The page lists the file. If the site still expects '{b['text']}' to be clicked, it's "
+                       + (f"ref {b['ref']}." if b.get("ref") else "visible after web_read."))
+    elif status in ("uploading", "converting"):
+        out["next"] = f"The site is still {status} the file: wait a few seconds, then check with web_read."
+    elif status == "failed":
+        out["next"] = "The site rejected the file: read page_errors (type, size), then try another file version."
+    out["note"] = ("upload_status: selected (only in the file field), uploading, converting, added (the page lists the "
+                   "file) or failed. saved stays false: the application keeps it only after the site saves it (often "
+                   "a Save button: web_click reports draft_saved).")
+    return out
+
+
+UPLOAD_WAIT = 10.0
+
+
+def _upload_status(state: dict, requests: list[int]) -> str:
+    if state.get("errors") or any(code >= 400 for code in requests):
+        return "failed"
+    if state.get("progress"):
+        return "uploading"
+    if state.get("converting"):
+        return "converting"
+    buttons = [b for b in state.get("buttons", []) if b.get("text")]
+    if state.get("in_dialog") and buttons and not state.get("shown_outside"):
+        return "selected"
+    if state.get("shown") or requests:
+        return "added"
+    return "selected"
 
 
 def _do_inspect_click(session, tab_id, ref):
@@ -1700,21 +2199,40 @@ def _do_click(session, tab_id, ref, kind):
     info = loc.evaluate(_INFO_JS)
     form_host = host_of(info["page_url"])
     writes: list[int] = []
+    failures: list[str] = []  # the website's own failed requests (5xx, or a page that didn't load)
 
     def on_response(response):
         req = response.request
         if req.method in ("POST", "PUT", "PATCH") and host_of(req.url) == form_host:
             writes.append(response.status)
+        site = host_of(req.url) == form_host or host_of(req.url).endswith("." + ".".join(form_host.split(".")[-2:]))
+        if site and (response.status >= 500 or (req.is_navigation_request() and response.status >= 400)) and \
+                req.resource_type in ("document", "xhr", "fetch"):
+            failures.append(f"{response.status} {req.method} {urlsplit(req.url).path[:80]}")
 
     if kind == "final":
         try:
             _capture(tab)  # answers stay recoverable if this attempt fails
         except Exception:  # noqa: BLE001
             pass
-    listening = kind in ("draft", "final")
-    if listening:
-        page.on("response", on_response)
+    pending: set = set()
+
+    def on_request(req):
+        if req.resource_type in ("document", "xhr", "fetch"):
+            pending.add(req)
+
+    def on_done(req):
+        pending.discard(req)
+
+    page.on("response", on_response)
+    page.on("request", on_request)
+    page.on("requestfinished", on_done)
+    page.on("requestfailed", on_done)
     toggled = checked = None
+    try:
+        signature = page.evaluate(_TEXT_SIG_JS)
+    except Exception:  # noqa: BLE001
+        signature = ""
     try:
         if _is_toggle(info):
             # The click was classified (and approved, if needed) for this option; the fallback only clicks its own
@@ -1726,13 +2244,17 @@ def _do_click(session, tab_id, ref, kind):
                                    "web_screenshot to look at it")
             checked = bool(loc.is_checked())
         else:
-            loc.click(timeout=10_000)
+            _click_element(page, loc, str(ref))
         page.wait_for_timeout(1000 if kind == "draft" else 500)
         _settle(tab.page)
+        if kind in ("plain", "attachment"):
+            _await_requests(tab.page, pending)  # lists and next pages are often fetched by script after the click
         outcome = _submission_outcome(tab, before, writes) if kind == "final" else None
     finally:
-        if listening:
-            page.remove_listener("response", on_response)
+        page.remove_listener("response", on_response)
+        page.remove_listener("request", on_request)
+        page.remove_listener("requestfinished", on_done)
+        page.remove_listener("requestfailed", on_done)
     known = set(_tabs)
     _sync()
     page = tab.page
@@ -1740,6 +2262,14 @@ def _do_click(session, tab_id, ref, kind):
     if tab.zoom != 1.0:
         _apply_zoom(tab)
     out = {"clicked": True, "url": page.url, "title": page.title()[:300], "tab_id": tab.id, "before_url": before}
+    try:
+        out["page_changed"] = page.url != before or page.evaluate(_TEXT_SIG_JS) != signature
+    except Exception:  # noqa: BLE001 - mid-navigation: it did change
+        out["page_changed"] = True
+    messages = _site_errors(page)
+    if messages or failures:
+        out["site_error"] = {"source": "website", "messages": messages, "failed_requests": failures[:8]}
+        out["recovery"] = SITE_ERROR_HELP
     if toggled:
         out.update(checked=checked, method=toggled)
     opened = [t for t in _tabs if t not in known]
@@ -2003,7 +2533,9 @@ def web_read(session: str = "default", include_text: bool = True, max_chars: int
 @tool("write", WRITE_WEB)
 def web_fill(fields: dict[str, str], session: str = "default", tab_id: str = "") -> dict:
     """Fill form fields by ref from web_read: {"12": "Jane Doe", "15": "Yes"}. Text fields are replaced; selects
-    take the option's visible text; checkboxes/radios take true/false (custom widgets whose input is covered are
+    and custom dropdowns (dropdown: "choose" in web_read, e.g. Workday "Phone Device Type") take the option's
+    visible text (LocalBridge opens the list, clicks the option and reads back what it shows; typeahead inputs get
+    the text typed, then the matching suggestion picked); checkboxes/radios take true/false (custom widgets whose input is covered are
     set through their label, and the reply's checks show the real checked state). Rich-text editors (rich_text: true,
     e.g. CKEditor essay boxes) are typed into like a user so the site's own counters and saving see the text; blank
     lines separate paragraphs. Each field is read back: "checks" says whether it shows the entered text. Answers are
@@ -2020,7 +2552,10 @@ def web_fill(fields: dict[str, str], session: str = "default", tab_id: str = "")
 @tool("write", WRITE_WEB)
 def web_upload(ref: str, path: str, session: str = "default", tab_id: str = "") -> dict:
     """Attach a local file to a file field by ref. Only files inside the user's upload folder (web_sessions shows
-    it; find files there with search_files / list_directory), up to 20 MB. Use the newest resume version."""
+    it; find files there with search_files / list_directory), up to 20 MB. Use the newest resume version.
+    Then watches the page for up to 10 s: upload_status is selected (only in the field: "next" names the Add /
+    Upload button still to click), uploading, converting, added (the page lists the file) or failed (page_errors).
+    saved is always false here: the application keeps the file once the site saves it (often a Save button)."""
     return _worker.call(_do_upload, *_target(session, tab_id), str(ref), upload_path(path))
 
 
@@ -2038,14 +2573,25 @@ def web_click(ref: str, session: str = "default", tab_id: str = "") -> dict:
     On sites the user listed in web.draft_save_sites, Save / Save and continue / Next buttons that keep the form on
     the same site, away from review, submit, recommendation or certification pages, save the draft without a
     dialog; the reply says whether the draft was saved (draft_saved true/false/null if unclear) and why.
+    Plain Save / Save changes buttons (no Next/Continue) save without a dialog on any allowed site too
+    (web.save_on_all_sites).
+    Removing, replacing or adding a resume or file attachment ("Remove resume", "Remove" next to resume.pdf, "Add"
+    in an upload dialog) needs no dialog (web.attachment_actions); a bare Remove/Delete with no file named next to
+    it, or anything about the application, account, profile or recommendations, still does.
     On sites in web.auto_certify_eligibility_sites, an eligibility attestation (citizenship / age) needed to
     start an application is clicked without a dialog and logged, unless anything mentions a final submission.
-    The reply's "action" is plain, draft, eligibility or final. CAPTCHA elements are never clicked."""
+    Clicks are real pointer clicks: if a pop-up, cookie banner or sticky bar covers the element, the error says what
+    covers it and lists its buttons' refs (LocalBridge never clicks through it). The reply says page_changed (use it
+    for "Next page" in long lists) and site_error when the website itself failed (with recovery advice).
+    The reply's "action" is plain, draft, attachment, eligibility or final. CAPTCHA elements are never clicked."""
     name, tid = _target(session, tab_id)
     kind, reason, preview, resolved = _worker.call(_do_inspect_click, name, tid, str(ref))
     if kind == "eligibility" and count_today("certifications") >= config.web_max_certifications_per_day:
         raise PermissionError(f"Daily limit of {config.web_max_certifications_per_day} automatic eligibility "
                               "certifications reached (web.max_certifications_per_day)")
+    if kind == "attachment" and count_today("attachments") >= MAX_ATTACHMENT_ACTIONS_PER_DAY:
+        raise PermissionError(f"Daily limit of {MAX_ATTACHMENT_ACTIONS_PER_DAY} automatic file actions reached; "
+                              "the user can do more in the window")
     if kind == "draft" and count_today("drafts") >= config.web_max_draft_saves_per_day:
         raise PermissionError(f"Daily limit of {config.web_max_draft_saves_per_day} draft saves reached "
                               "(web.max_draft_saves_per_day)")
@@ -2067,6 +2613,9 @@ def web_click(ref: str, session: str = "default", tab_id: str = "") -> dict:
         result["application_id"] = entry_id
         if result["submission_status"] != "confirmed":
             _pending_submissions[resolved] = {"id": entry_id, "before": result["before_url"]}
+    elif kind == "attachment":
+        record({**entry, "how": "automatic (web.attachment_actions)"}, "attachments")
+        security.audit(config.transport, "web_click (attachment action)", {}, True, preview["site"])
     elif kind == "eligibility":
         record({**entry, "certified_by": "automatic (web.auto_certify_eligibility_sites)"}, "certifications")
         security.audit(config.transport, "web_click (eligibility certification)", {}, True, preview["site"])

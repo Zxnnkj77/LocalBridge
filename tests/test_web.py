@@ -239,7 +239,9 @@ def test_live_read_fill_upload_submit(browser):
         web.web_fill({r["Resume"]: "x"}, "test")
     with pytest.raises(ValueError, match="Unknown element"):
         web.web_fill({"9999": "x"}, "test")
-    assert web.web_upload(r["Resume"], str(browser.job / "resume.pdf"), "test") == {"uploaded": "resume.pdf"}
+    up = web.web_upload(r["Resume"], str(browser.job / "resume.pdf"), "test")
+    assert up["file"] == "resume.pdf" and up["upload_status"] == "selected" and up["evidence"]["in_field"]
+    assert up["saved"] is False and up["uploaded"] is False  # a plain file field: sent with the form
 
     after = {e["ref"]: e for e in web.web_read("test", include_text=False)["elements"]}
     assert after[r["Full name"]]["value"] == "Jane Doe" and after[r["Authorized to work"]]["checked"]
@@ -328,14 +330,35 @@ def test_draft_save_allowed(drafts, label):
     ({"text": "Save", "heading": "Review and Submit"}, "review"),
     ({"text": "Save", "page_url": "https://wdts.orau.gov/app/certification"}, "certification"),
     ({"text": "Save", "page_url": "http://wdts.orau.gov/app/education", "action": "http://wdts.orau.gov/app/save"}, "https"),
-    ({"text": "Save", "page_url": "https://boards.greenhouse.io/x", "action": "https://boards.greenhouse.io/x"},
+    ({"text": "Next", "page_url": "https://boards.greenhouse.io/x", "action": "https://boards.greenhouse.io/x"},
      "draft_save_sites"),
+    ({"text": "Save and Continue", "page_url": "https://boards.greenhouse.io/x",
+      "action": "https://boards.greenhouse.io/x"}, "draft_save_sites"),
     ({"text": "Apply now"}, "label"),
     ({"text": ""}, "label"),
 ])
 def test_final_steps_need_approval(drafts, change, why):
     kind, reason = web.classify_click(_info(**change))
     assert kind == "final" and why in reason, reason
+
+
+@pytest.mark.parametrize("label", ["Save", "Save Changes", "Save draft", "Save for later", "保存"])
+def test_plain_save_on_any_allowed_site(drafts, label):
+    """A plain "Save Changes" button was treated as a final step: plain saves (no navigation) on any allowed site
+    are drafts, with every other draft check still applied."""
+    other = {"page_url": "https://boards.greenhouse.io/x", "action": "https://boards.greenhouse.io/x/save"}
+    kind, reason = web.classify_click(_info(text=label, **other))
+    assert kind == "draft" and "save_on_all_sites" in reason
+    assert web.classify_click(_info(text=label, **{**other, "heading": "Review and Submit"}))[0] == "final"
+    assert web.classify_click(_info(text=label, **{**other, "action": "https://boards.greenhouse.io/submit"}))[0] == "final"
+    assert web.classify_click(_info(text=label, **{**other, "page_url": "https://evil.example/x",
+                                                  "action": "https://evil.example/x"}))[0] == "final"
+
+
+def test_plain_save_on_any_site_can_be_turned_off(drafts, monkeypatch):
+    monkeypatch.setattr(config, "web_save_on_all_sites", False)
+    other = {"page_url": "https://boards.greenhouse.io/x", "action": "https://boards.greenhouse.io/x/save"}
+    assert web.classify_click(_info(text="Save Changes", **other))[0] == "final"
 
 
 def test_postback_links_and_plain_clicks(drafts):
@@ -469,6 +492,7 @@ def test_live_recommendation_page_and_unlisted_site_need_approval(app, monkeypat
     with pytest.raises(PermissionError):
         web.web_click(save, "test")
     monkeypatch.setattr(config, "web_draft_save_sites", [])
+    monkeypatch.setattr(config, "web_save_on_all_sites", False)
     save, *_ = app.buttons(school="MIT")
     with pytest.raises(PermissionError):
         web.web_click(save, "test")

@@ -22,8 +22,13 @@ Claude Desktop and Claude Code use stdio. Read README.md first.
    `tools/web.py` (owner's decision, 2026-12): a separate Playwright profile, site allowlist, local-network
    block, no AI-supplied JavaScript, no password typing, upload-folder only, a Mac dialog on every form
    submission and a daily cap. Keep all of those if you change it. The only clicks that skip the dialog are
-   draft saves on `web.draft_save_sites` and eligibility attestations on `web.auto_certify_eligibility_sites`
-   that pass every check in `classify_click`; uncertain means "final". Also keep: CAPTCHAs are user-only
+   draft saves on `web.draft_save_sites` (and plain Save / Save changes on any allowed site with
+   `web.save_on_all_sites`), file-attachment actions (`attachment_allowed`: a file named on the button or right next
+   to it, nothing about the application/account/profile/referrals/recommendations/submitting/payment) with
+   `web.attachment_actions`, and eligibility attestations on `web.auto_certify_eligibility_sites`, all only when they
+   pass every check in `classify_click`; uncertain means "final". Clicks are real pointer clicks (`_click_element`):
+   never `force=True` and never a synthetic event past an element that covers the target; custom-dropdown options
+   that read like actions are left to `web_click`. Also keep: CAPTCHAs are user-only
    (CAPTCHA frames excluded from `_frames`, `_no_captcha` on fill/click), no remote-debugging port (Playwright's
    pipe only), the tab-group extension limited to `tabs` + `tabGroups` with no content scripts or host access,
    `submitted` true only for a confirmed submission, and draft backups that skip `sensitive_field` values,
